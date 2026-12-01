@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pillow_heif import register_heif_opener
 from backend.geography import nearest_place
+from backend import video
 
 register_heif_opener()
 BASE = Path(__file__).resolve().parent.parent
@@ -35,7 +36,8 @@ DB = DATA / 'library.sqlite3'
 HIDDEN_AUTH = DATA / 'hidden_auth.json'
 hidden_sessions = {}
 hidden_attempts = []
-EXTENSIONS = {'.jpg', '.jpeg', '.png', '.heic', '.heif'}
+PHOTO_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.heic', '.heif'}
+EXTENSIONS = PHOTO_EXTENSIONS | video.VIDEO_EXTENSIONS
 app = FastAPI(title='Local Photo Library')
 app.add_middleware(CORSMiddleware, allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'], allow_methods=['*'], allow_headers=['*'])
 state = {'running': False, 'processed': 0, 'total': 0, 'errors': [], 'unsupported': 0, 'message': 'Not scanned yet'}
@@ -52,7 +54,7 @@ with closing(connect()) as c:
         size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, taken_at TEXT,
         date_source TEXT NOT NULL, width INTEGER, height INTEGER, available INTEGER NOT NULL DEFAULT 1)''')
     columns = {row['name'] for row in c.execute('PRAGMA table_info(photos)')}
-    for name, definition in [('latitude','REAL'), ('longitude','REAL'), ('location_indexed','INTEGER NOT NULL DEFAULT 0'), ('place_name','TEXT'), ('place_indexed','INTEGER NOT NULL DEFAULT 0'), ('source_root','TEXT'), ('relative_path','TEXT')]:
+    for name, definition in [('latitude','REAL'), ('longitude','REAL'), ('location_indexed','INTEGER NOT NULL DEFAULT 0'), ('place_name','TEXT'), ('place_indexed','INTEGER NOT NULL DEFAULT 0'), ('source_root','TEXT'), ('relative_path','TEXT'), ('media_type',"TEXT NOT NULL DEFAULT 'photo'"), ('duration','REAL'), ('video_codec','TEXT'), ('audio_codec','TEXT')]:
         if name not in columns:
             c.execute(f'ALTER TABLE photos ADD COLUMN {name} {definition}')
     c.execute('CREATE INDEX IF NOT EXISTS idx_photos_date ON photos(available, taken_at DESC, id DESC)')
@@ -151,6 +153,13 @@ def photo_info(path, stat):
             latitude = longitude = None
         return date, source, image.width, image.height, latitude, longitude
 
+def media_info(path, stat):
+    if video.is_video(path):
+        info = video.inspect(path, stat, format_timestamp)
+        return (info['date'],info['source'],info['width'],info['height'],info['latitude'],info['longitude'],
+                'video',info['duration'],info['video_codec'],info['audio_codec'])
+    return (*photo_info(path, stat),'photo',None,None,None)
+
 def scan(roots):
     if isinstance(roots, (str, Path)):
         roots = [Path(roots)]
@@ -192,18 +201,18 @@ def scan(roots):
                         place, place_indexed = photo_place(old['latitude'], old['longitude'])
                         c.execute('UPDATE photos SET place_name=?,place_indexed=?,available=1 WHERE id=?', (place,place_indexed,old['id']))
                     elif unchanged:
-                        _, _, _, _, latitude, longitude = photo_info(path, stat)
+                        _, _, _, _, latitude, longitude, _, _, _, _ = media_info(path, stat)
                         place, place_indexed = photo_place(latitude, longitude)
                         c.execute('UPDATE photos SET latitude=?,longitude=?,location_indexed=1,place_name=?,place_indexed=?,available=1 WHERE id=?', (latitude,longitude,place,place_indexed,old['id']))
                     else:
-                        date, source, width, height, latitude, longitude = photo_info(path, stat)
+                        date, source, width, height, latitude, longitude, media_type, duration, video_codec, audio_codec = media_info(path, stat)
                         place, place_indexed = photo_place(latitude, longitude)
-                        values = (path.name,stat.st_size,stat.st_mtime_ns,date,source,width,height,latitude,longitude,place,place_indexed)
+                        values = (path.name,stat.st_size,stat.st_mtime_ns,date,source,width,height,latitude,longitude,place,place_indexed,media_type,duration,video_codec,audio_codec)
                         if old:
-                            c.execute('''UPDATE photos SET filename=?,size=?,mtime_ns=?,taken_at=?,date_source=?,width=?,height=?,latitude=?,longitude=?,location_indexed=1,place_name=?,place_indexed=?,available=1 WHERE id=?''', values+(old['id'],))
+                            c.execute('''UPDATE photos SET filename=?,size=?,mtime_ns=?,taken_at=?,date_source=?,width=?,height=?,latitude=?,longitude=?,location_indexed=1,place_name=?,place_indexed=?,media_type=?,duration=?,video_codec=?,audio_codec=?,available=1 WHERE id=?''', values+(old['id'],))
                             photo_id = old['id']
                         else:
-                            cursor = c.execute('''INSERT INTO photos(path,source_root,relative_path,filename,size,mtime_ns,taken_at,date_source,width,height,latitude,longitude,location_indexed,place_name,place_indexed,available) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,1)''', (indexed_key(root,rel),str(root),rel)+values)
+                            cursor = c.execute('''INSERT INTO photos(path,source_root,relative_path,filename,size,mtime_ns,taken_at,date_source,width,height,latitude,longitude,location_indexed,place_name,place_indexed,media_type,duration,video_codec,audio_codec,available) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,1)''', (indexed_key(root,rel),str(root),rel)+values)
                             photo_id = cursor.lastrowid
                         for variant in ('thumb', 'preview'):
                             (PREVIEWS / f'{photo_id}-{variant}.jpg').unlink(missing_ok=True)
@@ -233,7 +242,7 @@ def make_preview(row, variant, root=None):
     if not target.exists():
         root = root or root_path()
         source = resolve_photo(row, root)
-        with Image.open(source) as image:
+        with (video.poster(source) if video.is_video(source) else Image.open(source)) as image:
             image = ImageOps.exif_transpose(image)
             image.thumbnail((320, 320) if variant == 'thumb' else (1920, 1920))
             if image.mode != 'RGB':
@@ -272,10 +281,13 @@ def status():
     root = root_path()
     with closing(connect()) as c:
         count = c.execute('SELECT count(*) FROM photos WHERE available=1').fetchone()[0]
+        photo_count = c.execute("SELECT count(*) FROM photos WHERE available=1 AND media_type='photo'").fetchone()[0]
+        video_count = c.execute("SELECT count(*) FROM photos WHERE available=1 AND media_type='video'").fetchone()[0]
         location_pending = c.execute('SELECT count(*) FROM photos WHERE available=1 AND location_indexed=0').fetchone()[0]
         place_pending = c.execute('SELECT count(*) FROM photos WHERE available=1 AND place_indexed=0').fetchone()[0]
     return {**state, 'folder': str(roots[0]) if roots else '', 'folders': [str(r) for r in roots],
             'unavailable_folders': [str(r) for r in roots if not r.is_dir()], 'drive_available': any(r.is_dir() for r in roots), 'count': count,
+            'photo_count': photo_count, 'video_count': video_count,
             'location_pending': location_pending, 'place_pending': place_pending,
             'place_lookup_available': importlib.util.find_spec('geonamescache') is not None,
             'recycle_folder': 'recycle_bin' if root else '',
@@ -350,39 +362,38 @@ def start_scan():
     return {'started': True}
 
 DateGroup = Literal['All','Day','Week','Month','Year']
+MediaFilter = Literal['all','photo','video']
+PhotoSort = Literal['date_desc','date_asc','location','size_desc','size_asc']
 
 def photo_order(sort, group):
     orders = {'date_desc': 'taken_at IS NULL, taken_at DESC, id DESC',
               'date_asc': 'taken_at IS NULL, taken_at ASC, id ASC',
-              'location': 'CASE WHEN latitude IS NULL OR longitude IS NULL THEN 2 WHEN place_name IS NULL THEN 1 ELSE 0 END, place_name COLLATE NOCASE, taken_at DESC, id DESC'}
-    if sort == 'location' and group != 'All':
+              'location': 'CASE WHEN latitude IS NULL OR longitude IS NULL THEN 2 WHEN place_name IS NULL THEN 1 ELSE 0 END, place_name COLLATE NOCASE, taken_at DESC, id DESC',
+              'size_desc': 'size DESC, id DESC', 'size_asc': 'size ASC, id ASC'}
+    if sort in ('location','size_desc','size_asc') and group != 'All':
         buckets = {'Day': "substr(taken_at,1,10)", 'Week': "date(substr(taken_at,1,10), '-' || ((CAST(strftime('%w', substr(taken_at,1,10)) AS INTEGER)+6)%7) || ' days')",
                    'Month': "substr(taken_at,1,7)", 'Year': "substr(taken_at,1,4)"}
-        return f"taken_at IS NULL, {buckets[group]} DESC, " + orders['location']
+        return f"taken_at IS NULL, {buckets[group]} DESC, " + orders[sort]
     return orders[sort]
 
 @app.get('/api/photos')
-def photos(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=200), sort: Literal['date_desc','date_asc','location'] = 'date_desc', group: DateGroup = 'All'):
+def photos(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=200), sort: PhotoSort = 'date_desc', group: DateGroup = 'All', media: MediaFilter = 'all'):
     with closing(connect()) as c:
-        rows = c.execute(f'SELECT id,filename,taken_at,date_source,width,height,latitude,longitude,place_name FROM photos WHERE available=1 ORDER BY {photo_order(sort,group)} LIMIT ? OFFSET ?', (limit, offset)).fetchall()
+        rows = c.execute(f'''SELECT id,filename,taken_at,date_source,width,height,latitude,longitude,place_name,media_type,duration,size
+            FROM photos WHERE available=1 AND (?='all' OR media_type=?) ORDER BY {photo_order(sort,group)} LIMIT ? OFFSET ?''', (media,media,limit,offset)).fetchall()
     return [dict(row) for row in rows]
 
 @app.get('/api/jump')
-def jump(date: str, sort: Literal['date_desc','date_asc','location'] = 'date_desc', group: DateGroup = 'All'):
+def jump(date: str, sort: PhotoSort = 'date_desc', group: DateGroup = 'All', media: MediaFilter = 'all'):
     try:
         datetime.strptime(date, '%Y-%m')
     except ValueError:
         raise HTTPException(400, 'Use a year and month')
     with closing(connect()) as c:
-        if sort == 'location':
-            row = c.execute(f'''SELECT position FROM (SELECT taken_at, ROW_NUMBER() OVER (ORDER BY {photo_order(sort,group)})-1 AS position FROM photos WHERE available=1)
-                WHERE substr(taken_at,1,7)=? ORDER BY position LIMIT 1''', (date,)).fetchone()
-            return {'offset': row['position'] if row else 0, 'found': bool(row)}
-        if sort == 'date_asc':
-            offset = c.execute('SELECT count(*) FROM photos WHERE available=1 AND taken_at < ?', (date + '-01',)).fetchone()[0]
-        else:
-            offset = c.execute('SELECT count(*) FROM photos WHERE available=1 AND taken_at >= ?', (date + '-32',)).fetchone()[0]
-    return {'offset': offset}
+        row = c.execute(f'''SELECT position FROM (SELECT taken_at, ROW_NUMBER() OVER (ORDER BY {photo_order(sort,group)})-1 AS position
+            FROM photos WHERE available=1 AND (?='all' OR media_type=?))
+            WHERE substr(taken_at,1,7)=? ORDER BY position LIMIT 1''', (media,media,date)).fetchone()
+        return {'offset': row['position'] if row else 0, 'found': bool(row)}
 
 @app.get('/api/photos/{photo_id}/{variant}')
 def photo_file(photo_id: int, variant: str):
@@ -395,6 +406,37 @@ def photo_file(photo_id: int, variant: str):
         return FileResponse(make_preview(row, variant), media_type='image/jpeg', headers={'Cache-Control': 'no-cache'})
     except (OSError, ValueError, UnidentifiedImageError) as exc:
         raise HTTPException(404, f'Unable to generate preview: {exc}') from exc
+
+def library_video(photo_id):
+    row = get_photo(photo_id)
+    if row['media_type'] != 'video':
+        raise HTTPException(400, 'This item is not a video')
+    return resolve_photo(row), row['video_codec'], row['audio_codec']
+
+def video_action(path, codec, audio, action, compatible=False):
+    try:
+        if action == 'prepare':
+            return video.prepare(path, DATA, codec, audio, compatible)
+        if action == 'status':
+            return video.status(path, DATA, codec, audio, compatible)
+        playable = video.playable_path(path, DATA, codec, audio, compatible)
+        if not playable:
+            raise HTTPException(409, 'Video playback copy is not ready')
+        return FileResponse(playable, media_type='video/mp4', headers={'Cache-Control': 'no-store'})
+    except OSError as exc:
+        raise HTTPException(503, f'Video is unavailable: {exc}') from exc
+
+@app.post('/api/videos/{photo_id}/prepare')
+def prepare_library_video(photo_id: int, compatible: bool = False):
+    return video_action(*library_video(photo_id), 'prepare', compatible)
+
+@app.get('/api/videos/{photo_id}/status')
+def library_video_status(photo_id: int, compatible: bool = False):
+    return video_action(*library_video(photo_id), 'status', compatible)
+
+@app.get('/api/videos/{photo_id}/stream')
+def stream_library_video(photo_id: int, compatible: bool = False):
+    return video_action(*library_video(photo_id), 'stream', compatible)
 
 def checked_root():
     root = root_path()
@@ -503,8 +545,8 @@ def list_storage(name):
             continue
         try:
             stat = path.stat()
-            date, source, width, height, latitude, longitude = photo_info(path, stat)
-            result.append({'id': path.name, 'filename': path.name, 'taken_at': date, 'date_source': source, 'width': width, 'height': height, 'latitude': latitude, 'longitude': longitude})
+            date, source, width, height, latitude, longitude, media_type, duration, _, _ = media_info(path, stat)
+            result.append({'id': path.name, 'filename': path.name, 'taken_at': date, 'date_source': source, 'width': width, 'height': height, 'latitude': latitude, 'longitude': longitude, 'media_type': media_type, 'duration': duration})
         except (OSError, ValueError, UnidentifiedImageError):
             continue
     return sorted(result, key=lambda p: p['taken_at'] or '', reverse=True)
@@ -525,7 +567,7 @@ def storage_file(folder, name, variant):
     if variant not in ('thumb', 'preview'):
         raise HTTPException(404, 'Unknown photo variant')
     try:
-        with Image.open(path) as image:
+        with (video.poster(path) if video.is_video(path) else Image.open(path)) as image:
             image = ImageOps.exif_transpose(image).convert('RGB')
             image.thumbnail((320, 320) if variant == 'thumb' else (1920, 1920))
             buffer = io.BytesIO()
@@ -534,6 +576,30 @@ def storage_file(folder, name, variant):
         return StreamingResponse(buffer, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
     except (OSError, ValueError, UnidentifiedImageError) as exc:
         raise HTTPException(404, f'Unable to read photo: {exc}') from exc
+
+def stored_video(folder, name, request):
+    if folder == 'hidden':
+        require_hidden(request)
+    directory = storage_folder(checked_root(), 'recycle_bin' if folder == 'recycle' else 'hidden')
+    if not name or Path(name).name != name or name in ('.','..') or '/' in name or '\\' in name:
+        raise HTTPException(400, 'Invalid filename')
+    path = directory / name
+    if path.is_symlink() or not path.is_file() or not video.is_video(path):
+        raise HTTPException(404, 'Video not found')
+    info = video.inspect(path, path.stat(), format_timestamp)
+    return path, info['video_codec'], info['audio_codec']
+
+@app.post('/api/storage/{folder}/video/prepare')
+def prepare_stored_video(folder: Literal['hidden','recycle'], request: Request, name: str, compatible: bool = False):
+    return video_action(*stored_video(folder,name,request), 'prepare', compatible)
+
+@app.get('/api/storage/{folder}/video/status')
+def stored_video_status(folder: Literal['hidden','recycle'], request: Request, name: str, compatible: bool = False):
+    return video_action(*stored_video(folder,name,request), 'status', compatible)
+
+@app.get('/api/storage/{folder}/video/stream')
+def stream_stored_video(folder: Literal['hidden','recycle'], request: Request, name: str, compatible: bool = False):
+    return video_action(*stored_video(folder,name,request), 'stream', compatible)
 
 @app.get('/api/recycle/file')
 def recycle_file(name: str, variant: str = 'thumb'):
@@ -551,7 +617,7 @@ def hidden_status():
     return {'configured': HIDDEN_AUTH.exists()}
 
 @app.post('/api/hidden/unlock')
-def unlock_hidden(payload: dict, response: Response):
+def unlock_hidden(payload: dict, response: Response, request: Request):
     password = payload.get('password')
     if not isinstance(password, str) or len(password) < 8 or len(password) > 256:
         raise HTTPException(400, 'Password must contain 8 to 256 characters')
@@ -577,7 +643,7 @@ def unlock_hidden(payload: dict, response: Response):
         hidden_sessions.clear()  # Only the most recently unlocked session remains valid.
         token = secrets.token_urlsafe(32)
         hidden_sessions[token] = now + 15 * 60
-    response.set_cookie('hidden_session', token, httponly=True, samesite='strict', max_age=15 * 60, path='/')
+    response.set_cookie('hidden_session', token, httponly=True, secure=request.url.scheme == 'https', samesite='strict', max_age=15 * 60, path='/')
     return {'unlocked': True}
 
 @app.post('/api/hidden/lock')
@@ -631,15 +697,15 @@ def unhide_photos(payload: dict, request: Request):
                     c.execute('DELETE FROM hidden_origins WHERE hidden_name=?', (name,))
                     if root.resolve() in [r.resolve() for r in configured_roots()]:
                         stat = target.stat()
-                        date, date_source, width, height, latitude, longitude = photo_info(target, stat)
+                        date, date_source, width, height, latitude, longitude, media_type, duration, video_codec, audio_codec = media_info(target, stat)
                         place, place_indexed = photo_place(latitude, longitude)
                         rel = str(target.relative_to(root.resolve()))
-                        values = (target.name,stat.st_size,stat.st_mtime_ns,date,date_source,width,height,latitude,longitude,place,place_indexed)
+                        values = (target.name,stat.st_size,stat.st_mtime_ns,date,date_source,width,height,latitude,longitude,place,place_indexed,media_type,duration,video_codec,audio_codec)
                         old = c.execute('SELECT id FROM photos WHERE source_root=? AND relative_path=?', (str(root),rel)).fetchone()
                         if old:
-                            c.execute('''UPDATE photos SET filename=?,size=?,mtime_ns=?,taken_at=?,date_source=?,width=?,height=?,latitude=?,longitude=?,location_indexed=1,place_name=?,place_indexed=?,available=1 WHERE id=?''', values+(old['id'],))
+                            c.execute('''UPDATE photos SET filename=?,size=?,mtime_ns=?,taken_at=?,date_source=?,width=?,height=?,latitude=?,longitude=?,location_indexed=1,place_name=?,place_indexed=?,media_type=?,duration=?,video_codec=?,audio_codec=?,available=1 WHERE id=?''', values+(old['id'],))
                         else:
-                            c.execute('''INSERT INTO photos(path,source_root,relative_path,filename,size,mtime_ns,taken_at,date_source,width,height,latitude,longitude,location_indexed,place_name,place_indexed,available) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,1)''', (indexed_key(root,rel),str(root),rel)+values)
+                            c.execute('''INSERT INTO photos(path,source_root,relative_path,filename,size,mtime_ns,taken_at,date_source,width,height,latitude,longitude,location_indexed,place_name,place_indexed,media_type,duration,video_codec,audio_codec,available) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,1)''', (indexed_key(root,rel),str(root),rel)+values)
                     c.commit()
                 moved.append({'name': name, 'filename': target.name})
             except (HTTPException, OSError, sqlite3.Error, ValueError) as exc:
@@ -666,3 +732,9 @@ def archive_recycled(payload: dict):
 # Register face-search routes after the library helpers are defined.
 from backend import faces
 faces.install(app, globals())
+
+# The production build can be served over the same HTTPS origin as the API.
+from fastapi.staticfiles import StaticFiles
+frontend_dist = BASE / 'frontend' / 'dist'
+if frontend_dist.is_dir():
+    app.mount('/', StaticFiles(directory=frontend_dist, html=True), name='frontend')

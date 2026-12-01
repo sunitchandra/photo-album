@@ -1,13 +1,15 @@
 # Local Photo Library
 
-A local photo browser for JPEG, PNG and HEIC/HEIF files. Originals stay in their folders until you explicitly choose to move them. The SQLite index and previews are stored in `data/` (or the directory specified by `PHOTO_ALBUM_DATA`). The server exposes the configured library without authentication: only use it on a trusted local network and do not expose it to the internet.
+A local photo and video browser. Originals stay in their folders until you explicitly choose to move them. The SQLite index and previews are stored in `data/` (or the directory specified by `PHOTO_ALBUM_DATA`). The server exposes the configured library without authentication: only use it on a trusted local network and do not expose it to the internet.
 
 ## Features
 
 - Browse JPEG, PNG, HEIC, and HEIF photos by day, week, month, or year, with a month jump.
+- Browse MP4, MOV, M4V, AVI, MKV, and WebM videos alongside photos, with thumbnails, duration, playback and seeking.
 - Browse and select multiple photo folders and drives on the server, without typing paths.
-- Sort the library by newest date, oldest date, or location using GPS metadata stored in the photos.
+- Filter the library to photos, videos, or both; sort by date, location, or original file size.
 - View photos full-screen, swipe between them, zoom, and download originals.
+- Share original photos and videos through supported devices' share menus over trusted HTTPS, with download as a fallback.
 - Index photos in the background with thumbnails, capture dates, and file-date fallbacks; rescan for changes.
 - Switch between light and dark themes.
 - Select individual or multiple photos and move them to a recycle bin, then to deleted photos after confirmation.
@@ -44,9 +46,42 @@ Open `http://localhost:5173` on the computer. On your phone, use `http://<comput
 
 The first scan creates thumbnails and can take time. Capture dates are preferred; otherwise the file creation date is used when available, then the modified date. Timestamps can change when files are copied. Removing a folder hides its photos while preserving the originals and their index; re-add and scan it to show them again. If a drive is disconnected, its index is retained and the app reports the unavailable folder. Unsupported files are counted and unreadable files are reported in scan status.
 
-Use **Sort by** in the library to select newest first, oldest first, or location. With location sorting, **All** groups by place; the other date controls group by date and then place. **Jump to** finds the first photo in the chosen month in the current ordering; in the All-by-location view, other photos from that month can appear elsewhere. Location names use an offline GeoNames dataset and are approximate: the nearest listed place may not be the exact location, and photos far from a listed place appear under **Location not identified**. Photos without usable GPS metadata appear under **No location available**. Coordinates can be viewed in the photo viewer. After upgrading an existing library, install the updated backend requirements, restart, and choose **Scan for photos** once to find names for already-indexed locations; this does not change the originals. GPS coordinates are processed locally and are not sent to a web service.
+Use **Show** in the library to display photos, videos, or both. **Sort by** offers newest or oldest date, location, and largest or smallest original file size. With location sorting, **All** groups by place; the other date controls group by date and then place. With size sorting, **All** sorts the whole filtered library by size; the date controls sort by size within each date group. **Jump to** finds the first matching item in the chosen month in the current ordering; when sorted by location or size, other items from that month can appear elsewhere. Location names use an offline GeoNames dataset and are approximate: the nearest listed place may not be the exact location, and photos far from a listed place appear under **Location not identified**. Photos without usable GPS metadata appear under **No location available**. Coordinates can be viewed in the photo viewer. After upgrading an existing library, install the updated backend requirements, restart, and choose **Scan for photos** once to find names for already-indexed locations; this does not change the originals. GPS coordinates are processed locally and are not sent to a web service.
 
 Place data is from [GeoNames](https://www.geonames.org/) via [geonamescache](https://github.com/yaph/geonamescache), under the [GeoNames attribution license](https://www.geonames.org/export/). The dataset contains populated places, not addresses, landmarks, or neighborhood boundaries.
+
+## Video playback and sharing
+
+Scan the library to index videos. Videos appear alongside photos and can be selected, hidden, restored, or moved to the recycle bin using the same controls. Video capture dates and GPS coordinates are read from available container metadata; when unavailable, the existing file-date fallback applies. Live Photos are not yet paired as a single item.
+
+Browser-compatible MP4 videos may play directly. Other formats are converted locally in the background to an H.264/AAC MP4 on first playback; the original is kept. Conversion can take time and disk space. Playback copies are stored in `data/video-cache` and are not automatically deleted. If the browser cannot play a direct video, the app attempts a compatible copy. Support still depends on the source codec and the device.
+
+Open any photo or video and select the share icon. On a supported browser over a trusted HTTPS connection, choose **Prepare file**, then **Share file** to open the device's share menu. Preparing loads the original file on the device and can take time or considerable memory for large videos. The shared original may contain GPS metadata. If file sharing or the format is unsupported, use **Download** instead. Share targets are controlled by the device and browser; individual apps may not accept every file type.
+
+### Local HTTPS for phone sharing
+
+The development URL using a local IP and plain HTTP is not a secure browser context, so native sharing will generally be unavailable there. To use HTTPS without exposing the app to the internet:
+
+1. Install the updated backend requirements in the same Python environment used to run the server.
+2. Find the computer's local Wi-Fi IP address with `ipconfig`. Replace `192.168.1.20` below with that address:
+
+   ```powershell
+   .\.venv\Scripts\python backend\create_https_cert.py --host 192.168.1.20
+   cd frontend
+   npm run build
+   cd ..
+   ```
+
+3. Transfer **only** `data/tls/local-ca.crt` to your personal phone through a trusted method and install it. On iPhone, manually installed root certificates also need TLS trust enabled under **Settings → General → About → Certificate Trust Settings**. See [Apple's instructions](https://support.apple.com/en-us/102390). Android certificate setup and browser support vary by device.
+4. Stop the existing backend using port 8000, then start the built app and API together:
+
+   ```powershell
+   .\.venv\Scripts\python -m uvicorn backend.app:app --host 0.0.0.0 --port 8000 --ssl-keyfile data\tls\server.key --ssl-certfile data\tls\server.crt
+   ```
+
+5. On the same Wi-Fi, open `https://192.168.1.20:8000` on the phone, using the same address supplied to the certificate script. If the address changes, run the script again with the new address and restart the server. If `PHOTO_ALBUM_DATA` is set, the TLS files live under that data directory instead.
+
+Keep `data/tls/local-ca.key` and `data/tls/server.key` private and never transfer them to the phone. Trust the local CA only on devices you control; a trusted CA can authenticate certificates signed with its private key. HTTPS encrypts the connection but does not add general app authentication. Do not expose the server to the internet.
 
 ## Moving photos
 
@@ -76,7 +111,7 @@ To recover a removed face, open **People → Removed faces**. Preview its photo,
 
 For newly scanned photos, saved merges and assignments provide confirmed examples; similar faces that were previously removed from a person also act as counterexamples for that person. This changes how the app groups faces, not the underlying model weights. It reduces repeat mistakes but cannot guarantee correct grouping; review new matches and correct them when needed.
 
-Scanning is opt-in, runs locally in the background, and can take time. First use the library's **Scan for photos** control after adding or changing files. Then, in People, choose **Scan new or changed photos** to index their faces. This incremental scan skips unchanged photos; it is not a full reset. Recognition can miss people, show the same person in more than one group, or group different people together, particularly with small, obscured, or low-quality faces. Hidden and recycled photos are excluded. Face features and names are stored locally in `data/library.sqlite3`; they are sensitive personal data, so include the database in your backup and protect filesystem and local network access. The app does not provide general user authentication.
+Scanning is opt-in, runs locally in the background, and can take time. First use the library's **Scan for photos** control after adding or changing files. Then, in People, choose **Scan new or changed photos** to index their faces. This incremental scan skips unchanged photos; it is not a full reset. Videos are sampled at up to 12 points, so a person appearing between sampled frames can be missed. Recognition can miss people, show the same person in more than one group, or group different people together, particularly with small, obscured, or low-quality faces. Hidden and recycled photos are excluded. Face features and names are stored locally in `data/library.sqlite3`; they are sensitive personal data, so include the database in your backup and protect filesystem and local network access. The app does not provide general user authentication.
 
 The models are provided by [OpenCV Zoo](https://github.com/opencv/opencv_zoo): [YuNet detection](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) is MIT licensed, and [SFace recognition](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface) is Apache 2.0 licensed.
 

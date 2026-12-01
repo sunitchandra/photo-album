@@ -24,6 +24,8 @@ def install(app, lib):
           x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL, embedding BLOB NOT NULL, label TEXT)''')
         if 'label' not in {row['name'] for row in c.execute('PRAGMA table_info(detected_faces)')}:
             c.execute('ALTER TABLE detected_faces ADD COLUMN label TEXT')
+        if 'frame_time' not in {row['name'] for row in c.execute('PRAGMA table_info(detected_faces)')}:
+            c.execute('ALTER TABLE detected_faces ADD COLUMN frame_time REAL')
         c.execute('CREATE INDEX IF NOT EXISTS face_photo_idx ON detected_faces(photo_id)')
         c.execute('CREATE TABLE IF NOT EXISTS manual_face_groups (face_id INTEGER PRIMARY KEY, group_id TEXT NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS face_separations (face_id INTEGER NOT NULL, other_face_id INTEGER NOT NULL, PRIMARY KEY(face_id,other_face_id))')
@@ -56,33 +58,37 @@ def install(app, lib):
                 for row in rows:
                     try:
                         path = lib['resolve_photo'](row, root)
-                        with Image.open(path) as img:
-                            img = ImageOps.exif_transpose(img).convert('RGB')
-                            img.thumbnail((1600, 1600))
-                            width, height = img.size
-                            bgr = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
-                        if width < 32 or height < 32:
-                            detections = None
+                        found = []
+                        if row['media_type'] == 'video':
+                            frames = lib['video'].face_frames(path, row['duration'])
                         else:
+                            with Image.open(path) as original:
+                                frames = [(None, ImageOps.exif_transpose(original).convert('RGB'))]
+                        for frame_time, img in frames:
+                            with img:
+                                img.thumbnail((1600, 1600))
+                                width, height = img.size
+                                bgr = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
+                            if width < 32 or height < 32:
+                                continue
                             detector.setInputSize((width, height))
                             _, detections = detector.detect(bgr)
-                        found = []
-                        if detections is not None:
-                            for face in detections:
-                                aligned = recognizer.alignCrop(bgr, face)
-                                vector = recognizer.feature(aligned).reshape(-1).astype(np.float32)
-                                norm = np.linalg.norm(vector)
-                                if not norm:
-                                    continue
-                                x, y, w, h = [float(n) for n in face[:4]]
-                                found.append((row['id'], x / width, y / height, w / width, h / height, (vector / norm).tobytes()))
+                            if detections is not None:
+                                for face in detections:
+                                    aligned = recognizer.alignCrop(bgr, face)
+                                    vector = recognizer.feature(aligned).reshape(-1).astype(np.float32)
+                                    norm = np.linalg.norm(vector)
+                                    if not norm:
+                                        continue
+                                    x, y, w, h = [float(n) for n in face[:4]]
+                                    found.append((row['id'], x / width, y / height, w / width, h / height, (vector / norm).tobytes(),frame_time))
                         c.execute('DELETE FROM person_order WHERE face_id IN (SELECT id FROM detected_faces WHERE photo_id=?)', (row['id'],))
                         c.execute('DELETE FROM person_covers WHERE face_id IN (SELECT id FROM detected_faces WHERE photo_id=?)', (row['id'],))
                         c.execute('DELETE FROM ignored_faces WHERE face_id IN (SELECT id FROM detected_faces WHERE photo_id=?)', (row['id'],))
                         c.execute('DELETE FROM face_separations WHERE face_id IN (SELECT id FROM detected_faces WHERE photo_id=?) OR other_face_id IN (SELECT id FROM detected_faces WHERE photo_id=?)', (row['id'],row['id']))
                         c.execute('DELETE FROM manual_face_groups WHERE face_id IN (SELECT id FROM detected_faces WHERE photo_id=?)', (row['id'],))
                         c.execute('DELETE FROM detected_faces WHERE photo_id=?', (row['id'],))
-                        c.executemany('INSERT INTO detected_faces(photo_id,x,y,w,h,embedding) VALUES(?,?,?,?,?,?)', found)
+                        c.executemany('INSERT INTO detected_faces(photo_id,x,y,w,h,embedding,frame_time) VALUES(?,?,?,?,?,?,?)', found)
                         c.execute('INSERT OR REPLACE INTO face_scan_results VALUES(?,?,?)', (row['id'],row['size'],row['mtime_ns']))
                         c.commit()
                     except Exception as exc:
@@ -121,7 +127,7 @@ def install(app, lib):
         """Group similar detections without merging two faces from the same photo."""
         _, _, np = models()
         with closing(connect()) as c:
-            rows = c.execute('''SELECT f.id, f.photo_id, f.label, f.embedding, m.group_id, cover.cover_face_id, cover.updated_at AS cover_updated, ordering.priority, ordering.updated_at AS order_updated FROM detected_faces f JOIN photos p ON p.id=f.photo_id
+            rows = c.execute('''SELECT f.id, f.photo_id, f.frame_time, f.label, f.embedding, m.group_id, cover.cover_face_id, cover.updated_at AS cover_updated, ordering.priority, ordering.updated_at AS order_updated FROM detected_faces f JOIN photos p ON p.id=f.photo_id
                 JOIN face_scan_results s ON s.photo_id=p.id AND s.size=p.size AND s.mtime_ns=p.mtime_ns
                 LEFT JOIN manual_face_groups m ON m.face_id=f.id
                 LEFT JOIN person_covers cover ON cover.face_id=f.id
@@ -147,7 +153,7 @@ def install(app, lib):
             row_rejections = rejected_by_source.get(row['id'], {})
             best, best_score = None, 0.363
             for group in groups:
-                if row['photo_id'] in group['photo_ids'] or vector.shape != group['centroid'].shape:
+                if (row['photo_id'],row['frame_time']) in group['photo_frames'] or vector.shape != group['centroid'].shape:
                     continue
                 if excluded.get(row['id'], set()).intersection(group['members']):
                     continue
@@ -172,6 +178,7 @@ def install(app, lib):
             if best is None:
                 groups.append({'id': row['id'], 'photo_id': row['photo_id'], 'label': label or None,
                                'members': [row['id']], 'photo_ids': {row['photo_id']},
+                               'photo_frames': {(row['photo_id'],row['frame_time'])},
                                'sum': vector.copy(), 'centroid': vector.copy(), 'examples': [vector.copy()],
                                'manual_keys': {row['group_id']} if row['group_id'] else set(),
                                'rejected': dict(row_rejections),
@@ -180,6 +187,7 @@ def install(app, lib):
             else:
                 best['members'].append(row['id'])
                 best['photo_ids'].add(row['photo_id'])
+                best['photo_frames'].add((row['photo_id'],row['frame_time']))
                 if row['group_id']:
                     best['manual_keys'].add(row['group_id'])
                 if row['cover_face_id'] is not None:
@@ -207,6 +215,7 @@ def install(app, lib):
             for item in [group, *matches[1:]]:
                 target['members'].extend(item['members'])
                 target['photo_ids'].update(item['photo_ids'])
+                target['photo_frames'].update(item['photo_frames'])
                 target['manual_keys'].update(item['manual_keys'])
                 target['cover_candidates'].extend(item['cover_candidates'])
                 target['order_candidates'].extend(item['order_candidates'])
@@ -264,7 +273,7 @@ def install(app, lib):
     def face_row(face_id, ignored=False):
         with closing(connect()) as c:
             condition = 'EXISTS' if ignored else 'NOT EXISTS'
-            row = c.execute('''SELECT f.*,p.path,p.filename,p.source_root,p.relative_path FROM detected_faces f JOIN photos p ON p.id=f.photo_id
+            row = c.execute('''SELECT f.*,p.path,p.filename,p.source_root,p.relative_path,p.media_type FROM detected_faces f JOIN photos p ON p.id=f.photo_id
                 JOIN face_scan_results s ON s.photo_id=p.id AND s.size=p.size AND s.mtime_ns=p.mtime_ns
                 WHERE f.id=? AND p.available=1 AND ''' + condition + ''' (SELECT 1 FROM ignored_faces ignored WHERE ignored.face_id=f.id)''', (face_id,)).fetchone()
         if not row:
@@ -444,7 +453,8 @@ def install(app, lib):
 
     def render_face(row):
         try:
-            with Image.open(lib['resolve_photo'](row)) as img:
+            source = lib['resolve_photo'](row)
+            with (lib['video'].poster(source,row['frame_time']) if row['media_type']=='video' else Image.open(source)) as img:
                 img = ImageOps.exif_transpose(img).convert('RGB')
                 w, h = img.size
                 x, y, fw, fh = row['x']*w, row['y']*h, row['w']*w, row['h']*h
@@ -470,6 +480,6 @@ def install(app, lib):
     def matching_photos(face_id: int):
         group = find_group(face_id)
         with closing(connect()) as c:
-            rows = c.execute('''SELECT id,filename,taken_at,date_source,width,height FROM photos
+            rows = c.execute('''SELECT id,filename,taken_at,date_source,width,height,latitude,longitude,place_name,media_type,duration FROM photos
                 WHERE available=1 ORDER BY taken_at DESC,id DESC''').fetchall()
         return [dict(row) for row in rows if row['id'] in group['photo_ids']]
