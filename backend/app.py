@@ -42,6 +42,14 @@ app = FastAPI(title='Local Photo Library')
 app.add_middleware(CORSMiddleware, allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'], allow_methods=['*'], allow_headers=['*'])
 state = {'running': False, 'processed': 0, 'total': 0, 'errors': [], 'unsupported': 0, 'message': 'Not scanned yet'}
 lock = threading.Lock()
+scan_cancel = threading.Event()
+
+class ScanStopped(Exception):
+    pass
+
+def check_scan_stopped():
+    if scan_cancel.is_set():
+        raise ScanStopped()
 
 def connect():
     c = sqlite3.connect(DB, timeout=30)
@@ -60,7 +68,36 @@ with closing(connect()) as c:
     c.execute('CREATE INDEX IF NOT EXISTS idx_photos_date ON photos(available, taken_at DESC, id DESC)')
     c.execute('CREATE INDEX IF NOT EXISTS idx_photos_source_path ON photos(source_root,relative_path)')
     c.execute('CREATE TABLE IF NOT EXISTS hidden_origins (hidden_name TEXT PRIMARY KEY, library_root TEXT NOT NULL, original_path TEXT NOT NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS issues (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, category TEXT NOT NULL, message TEXT NOT NULL, dismissed INTEGER NOT NULL DEFAULT 0)')
     c.commit()
+
+def record_issues(category, messages, dismissed=False):
+    if not messages:
+        return
+    with closing(connect()) as c:
+        c.executemany('INSERT INTO issues(created_at, category, message, dismissed) VALUES(?,?,?,?)',
+                      [(datetime.now().astimezone().isoformat(), category, str(message), int(dismissed)) for message in messages])
+        c.commit()
+
+@app.get('/api/issues')
+def list_issues():
+    with closing(connect()) as c:
+        return [dict(row) for row in c.execute('SELECT id, created_at, category, message, dismissed FROM issues ORDER BY created_at DESC, id DESC')]
+
+@app.post('/api/issues')
+def create_issue(payload: dict):
+    message = payload.get('message')
+    if not isinstance(message, str) or not message.strip() or len(message) > 10000:
+        raise HTTPException(400, 'Invalid issue message')
+    record_issues('Application', [message.strip()], dismissed=True)
+    return {'recorded': True}
+
+@app.post('/api/issues/{issue_id}/dismiss')
+def dismiss_issue(issue_id: int):
+    with closing(connect()) as c:
+        c.execute('UPDATE issues SET dismissed=1 WHERE id=?', (issue_id,))
+        c.commit()
+    return {'dismissed': True}
 
 def configured_roots():
     if not CONFIG.exists():
@@ -160,14 +197,16 @@ def media_info(path, stat):
                 'video',info['duration'],info['video_codec'],info['audio_codec'])
     return (*photo_info(path, stat),'photo',None,None,None)
 
-def scan(roots):
+def scan(roots, media='all'):
     if isinstance(roots, (str, Path)):
         roots = [Path(roots)]
     roots = [Path(root) for root in roots]
     errors, files, unsupported = [], [], 0
+    changed_previews = set()
     complete = {str(root): True for root in roots}
     try:
         for root in roots:
+            check_scan_stopped()
             if not root.is_dir():
                 complete[str(root)] = False
                 errors.append(f'{root}: folder or drive is unavailable')
@@ -176,19 +215,30 @@ def scan(roots):
                 complete[str(source)] = False
                 errors.append(str(error))
             for folder, dirs, names in os.walk(root, onerror=walk_error, followlinks=False):
+                check_scan_stopped()
+                state['current_file'] = Path(folder).name or str(root)
                 dirs[:] = [d for d in dirs if not (Path(folder) / d).is_symlink() and not (Path(folder) / d).resolve().is_relative_to(DATA)]
                 for name in names:
+                    check_scan_stopped()
+                    state['current_file'] = name
                     path = Path(folder) / name
                     if path.is_symlink():
                         continue
                     if path.suffix.lower() in EXTENSIONS:
-                        files.append((root,path))
+                        kind = 'video' if video.is_video(path) else 'photo'
+                        if media == 'all' or media == kind:
+                            files.append((root,path))
+                            state['discovered'] = len(files)
                     else:
                         unsupported += 1
-        state.update(total=len(files), unsupported=unsupported, message='Indexing photos')
+        state.update(scan_phase='indexing', current_file='', total=len(files), unsupported=unsupported,
+                     message={'all':'Indexing photos and videos','photo':'Indexing photos','video':'Indexing videos'}[media])
         with closing(connect()) as c:
             seen = []
-            for root,path in files:
+            try:
+              for root,path in files:
+                check_scan_stopped()
+                state['current_file'] = path.name
                 try:
                     stat = path.stat()
                     rel = str(path.relative_to(root))
@@ -214,28 +264,45 @@ def scan(roots):
                         else:
                             cursor = c.execute('''INSERT INTO photos(path,source_root,relative_path,filename,size,mtime_ns,taken_at,date_source,width,height,latitude,longitude,location_indexed,place_name,place_indexed,media_type,duration,video_codec,audio_codec,available) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,1)''', (indexed_key(root,rel),str(root),rel)+values)
                             photo_id = cursor.lastrowid
+                        changed_previews.add(photo_id)
                         for variant in ('thumb', 'preview'):
                             (PREVIEWS / f'{photo_id}-{variant}.jpg').unlink(missing_ok=True)
-                    c.commit()
                     row = c.execute('SELECT * FROM photos WHERE source_root=? AND relative_path=?', (str(root),rel)).fetchone()
                     make_preview(row, 'thumb', root)
                 except (OSError, ValueError, UnidentifiedImageError) as exc:
                     complete[str(root)] = False
                     errors.append(f'{path}: {exc}')
                 state['processed'] += 1
+              with lock:
+                check_scan_stopped()
+                state.update(scan_phase='finalizing', current_file='', message='Finishing scan')
+            except ScanStopped:
+                if state.get('cancel_mode') == 'discard':
+                    c.rollback()
+                    for photo_id in changed_previews:
+                        for variant in ('thumb', 'preview'):
+                            (PREVIEWS / f'{photo_id}-{variant}.jpg').unlink(missing_ok=True)
+                else:
+                    c.commit()
+                raise
             c.execute('CREATE TEMP TABLE seen(source_root TEXT,relative_path TEXT,PRIMARY KEY(source_root,relative_path))')
             c.executemany('INSERT OR IGNORE INTO seen VALUES(?,?)',seen)
             for root in roots:
                 if complete[str(root)] and root.is_dir():
-                    c.execute('''UPDATE photos SET available=0 WHERE source_root=? AND NOT EXISTS
-                        (SELECT 1 FROM seen WHERE seen.source_root=photos.source_root AND seen.relative_path=photos.relative_path)''',(str(root),))
+                    c.execute('''UPDATE photos SET available=0 WHERE source_root=? AND (?='all' OR media_type=?) AND NOT EXISTS
+                        (SELECT 1 FROM seen WHERE seen.source_root=photos.source_root AND seen.relative_path=photos.relative_path)''',(str(root),media,media))
             c.commit()
         state['message'] = 'Scan complete' if all(complete.values()) else 'Some folders could not be scanned; their indexes were retained'
+    except ScanStopped:
+        state['message'] = 'Scan stopped; scan changes discarded' if state.get('cancel_mode') == 'discard' else 'Scan stopped; indexed items kept'
     except Exception as exc:
         errors.append(str(exc))
         state['message'] = 'Scan failed; existing index retained'
     finally:
-        state.update(running=False, errors=errors)
+        try:
+            record_issues('Library scan', errors)
+        finally:
+            state.update(running=False, errors=errors, scan_phase='idle', current_file='')
 
 def make_preview(row, variant, root=None):
     target = PREVIEWS / f"{row['id']}-{variant}.jpg"
@@ -268,6 +335,15 @@ def resolve_photo(row, root=None):
         raise HTTPException(404, 'Photo is unavailable')
     return path
 
+def photo_with_location(row):
+    item = dict(row)
+    root = item.pop('source_root', None) or root_path()
+    relative = item.pop('relative_path', None)
+    legacy_path = item.pop('path', None)
+    relative = relative or legacy_path
+    item['file_location'] = str(Path(root) / relative) if root and relative else None
+    return item
+
 def get_photo(photo_id):
     with closing(connect()) as c:
         row = c.execute('SELECT * FROM photos WHERE id=? AND available=1', (photo_id,)).fetchone()
@@ -285,10 +361,14 @@ def status():
         video_count = c.execute("SELECT count(*) FROM photos WHERE available=1 AND media_type='video'").fetchone()[0]
         location_pending = c.execute('SELECT count(*) FROM photos WHERE available=1 AND location_indexed=0').fetchone()[0]
         place_pending = c.execute('SELECT count(*) FROM photos WHERE available=1 AND place_indexed=0').fetchone()[0]
+        photo_location_pending = c.execute("SELECT count(*) FROM photos WHERE available=1 AND media_type='photo' AND (location_indexed=0 OR place_indexed=0)").fetchone()[0]
+        video_location_pending = c.execute("SELECT count(*) FROM photos WHERE available=1 AND media_type='video' AND (location_indexed=0 OR place_indexed=0)").fetchone()[0]
+        pending_issues = [dict(row) for row in c.execute('SELECT id, created_at, category, message, dismissed FROM issues WHERE dismissed=0 ORDER BY created_at DESC, id DESC')]
     return {**state, 'folder': str(roots[0]) if roots else '', 'folders': [str(r) for r in roots],
             'unavailable_folders': [str(r) for r in roots if not r.is_dir()], 'drive_available': any(r.is_dir() for r in roots), 'count': count,
-            'photo_count': photo_count, 'video_count': video_count,
+            'photo_count': photo_count, 'video_count': video_count, 'scan_filter_version': 1, 'pending_issues': pending_issues,
             'location_pending': location_pending, 'place_pending': place_pending,
+            'photo_location_pending': photo_location_pending, 'video_location_pending': video_location_pending,
             'place_lookup_available': importlib.util.find_spec('geonamescache') is not None,
             'recycle_folder': 'recycle_bin' if root else '',
             'deleted_folder': 'deleted_photos' if root else ''}
@@ -350,16 +430,29 @@ def browse_folders(path: str = ''):
     return {'path': str(folder), 'parent': parent, 'folders': entries}
 
 @app.post('/api/scan')
-def start_scan():
+def start_scan(media: Literal['all','photo','video'] = 'all'):
     roots = configured_roots()
     if not roots or not any(root.is_dir() for root in roots):
         raise HTTPException(400, 'Configure an available photo folder first')
     with lock:
         if state['running'] or state.get('face_running'):
             raise HTTPException(409, 'Scan already running')
-        state.update(running=True, processed=0, total=0, errors=[], unsupported=0, message='Finding photos')
-        threading.Thread(target=scan, args=(roots,), daemon=True).start()
-    return {'started': True}
+        scan_cancel.clear()
+        state.update(running=True, processed=0, total=0, discovered=0, current_file='', scan_phase='finding', cancel_mode=None, errors=[], unsupported=0,
+                     message={'all':'Finding photos and videos','photo':'Finding photos','video':'Finding videos'}[media])
+        threading.Thread(target=scan, args=(roots,media), daemon=True).start()
+    return {'started': True, 'media': media}
+
+@app.post('/api/scan/stop')
+def stop_scan(mode: Literal['keep','discard'] = 'keep'):
+    with lock:
+        if not state['running'] or state.get('scan_phase') == 'finalizing':
+            raise HTTPException(409, 'The scan has already finished or is finishing')
+        if scan_cancel.is_set():
+            raise HTTPException(409, 'The scan is already stopping')
+        state.update(cancel_mode=mode, message='Stopping scan')
+        scan_cancel.set()
+    return {'stopping': True, 'mode': mode}
 
 DateGroup = Literal['All','Day','Week','Month','Year']
 MediaFilter = Literal['all','photo','video']
@@ -379,9 +472,9 @@ def photo_order(sort, group):
 @app.get('/api/photos')
 def photos(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=200), sort: PhotoSort = 'date_desc', group: DateGroup = 'All', media: MediaFilter = 'all'):
     with closing(connect()) as c:
-        rows = c.execute(f'''SELECT id,filename,taken_at,date_source,width,height,latitude,longitude,place_name,media_type,duration,size
+        rows = c.execute(f'''SELECT id,filename,taken_at,date_source,width,height,latitude,longitude,place_name,media_type,duration,size,source_root,relative_path,path
             FROM photos WHERE available=1 AND (?='all' OR media_type=?) ORDER BY {photo_order(sort,group)} LIMIT ? OFFSET ?''', (media,media,limit,offset)).fetchall()
-    return [dict(row) for row in rows]
+    return [photo_with_location(row) for row in rows]
 
 @app.get('/api/jump')
 def jump(date: str, sort: PhotoSort = 'date_desc', group: DateGroup = 'All', media: MediaFilter = 'all'):
@@ -546,7 +639,7 @@ def list_storage(name):
         try:
             stat = path.stat()
             date, source, width, height, latitude, longitude, media_type, duration, _, _ = media_info(path, stat)
-            result.append({'id': path.name, 'filename': path.name, 'taken_at': date, 'date_source': source, 'width': width, 'height': height, 'latitude': latitude, 'longitude': longitude, 'media_type': media_type, 'duration': duration})
+            result.append({'id': path.name, 'filename': path.name, 'taken_at': date, 'date_source': source, 'width': width, 'height': height, 'latitude': latitude, 'longitude': longitude, 'media_type': media_type, 'duration': duration, 'file_location': str(path)})
         except (OSError, ValueError, UnidentifiedImageError):
             continue
     return sorted(result, key=lambda p: p['taken_at'] or '', reverse=True)

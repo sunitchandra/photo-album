@@ -100,8 +100,11 @@ def install(app, lib):
             errors.append(str(exc))
             progress['message'] = 'Face scan failed'
         finally:
-            progress.update(running=False, errors=errors)
-            state['face_running'] = False
+            try:
+                lib['record_issues']('People scan', errors)
+            finally:
+                progress.update(running=False, errors=errors)
+                state['face_running'] = False
 
     @app.get('/api/faces/status')
     def face_status():
@@ -480,6 +483,6 @@ def install(app, lib):
     def matching_photos(face_id: int):
         group = find_group(face_id)
         with closing(connect()) as c:
-            rows = c.execute('''SELECT id,filename,taken_at,date_source,width,height,latitude,longitude,place_name,media_type,duration FROM photos
+            rows = c.execute('''SELECT id,filename,taken_at,date_source,width,height,latitude,longitude,place_name,media_type,duration,source_root,relative_path,path FROM photos
                 WHERE available=1 ORDER BY taken_at DESC,id DESC''').fetchall()
-        return [dict(row) for row in rows if row['id'] in group['photo_ids']]
+        return [lib['photo_with_location'](row) for row in rows if row['id'] in group['photo_ids']]
