@@ -1,9 +1,11 @@
 """Local photo library service."""
 import json
 import io
+import importlib.util
 import hashlib
 import hmac
 import mimetypes
+import math
 import os
 import secrets
 import shutil
@@ -13,12 +15,14 @@ import time
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pillow_heif import register_heif_opener
+from backend.geography import nearest_place
 
 register_heif_opener()
 BASE = Path(__file__).resolve().parent.parent
@@ -47,17 +51,41 @@ with closing(connect()) as c:
         id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, filename TEXT NOT NULL,
         size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, taken_at TEXT,
         date_source TEXT NOT NULL, width INTEGER, height INTEGER, available INTEGER NOT NULL DEFAULT 1)''')
+    columns = {row['name'] for row in c.execute('PRAGMA table_info(photos)')}
+    for name, definition in [('latitude','REAL'), ('longitude','REAL'), ('location_indexed','INTEGER NOT NULL DEFAULT 0'), ('place_name','TEXT'), ('place_indexed','INTEGER NOT NULL DEFAULT 0'), ('source_root','TEXT'), ('relative_path','TEXT')]:
+        if name not in columns:
+            c.execute(f'ALTER TABLE photos ADD COLUMN {name} {definition}')
     c.execute('CREATE INDEX IF NOT EXISTS idx_photos_date ON photos(available, taken_at DESC, id DESC)')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_photos_source_path ON photos(source_root,relative_path)')
     c.execute('CREATE TABLE IF NOT EXISTS hidden_origins (hidden_name TEXT PRIMARY KEY, library_root TEXT NOT NULL, original_path TEXT NOT NULL)')
     c.commit()
 
-def root_path():
+def configured_roots():
     if not CONFIG.exists():
-        return None
+        return []
     try:
-        return Path(json.loads(CONFIG.read_text(encoding='utf-8'))['folder'])
-    except (ValueError, KeyError, OSError):
-        return None
+        config = json.loads(CONFIG.read_text(encoding='utf-8'))
+        folders = config.get('folders') or ([config['folder']] if config.get('folder') else [])
+        return [Path(folder) for folder in folders]
+    except (ValueError, KeyError, OSError, TypeError):
+        return []
+
+def root_path():
+    roots = configured_roots()
+    return next((root for root in roots if root.is_dir()), roots[0] if roots else None)
+
+def migrate_legacy_sources():
+    roots = configured_roots()
+    if roots:
+        with closing(connect()) as c:
+            c.execute('UPDATE photos SET source_root=?,relative_path=path WHERE source_root IS NULL', (str(roots[0]),))
+            c.commit()
+
+def indexed_key(root, relative):
+    source = os.path.normcase(str(root.resolve())).encode('utf-8')
+    return f"source:{hashlib.sha256(source).hexdigest()}:{relative}"
+
+migrate_legacy_sources()
 
 def storage_folder(root, name):
     """Keep moved photos in the application data folder, never a symlink."""
@@ -71,6 +99,13 @@ def format_timestamp(value):
         return datetime.fromtimestamp(value).isoformat(timespec='seconds')
     except (ValueError, OverflowError, OSError, TypeError):
         return None
+
+def photo_place(latitude, longitude):
+    if latitude is None or longitude is None:
+        return None, 1
+    if importlib.util.find_spec('geonamescache') is None:
+        return None, 0
+    return nearest_place(latitude, longitude), 1
 
 def photo_info(path, stat):
     with Image.open(path) as image:
@@ -93,61 +128,100 @@ def photo_info(path, stat):
         if not date:
             date = format_timestamp(stat.st_mtime)
             source = 'file modified' if date else 'unknown'
-        return date, source, image.width, image.height
+        latitude = longitude = None
+        try:
+            gps = exif.get_ifd(0x8825) if 0x8825 in exif else {}
+            def coordinate(values, reference, positive, negative, limit):
+                if isinstance(reference, bytes):
+                    reference = reference.decode('ascii')
+                reference = str(reference).strip().upper()
+                if reference not in (positive, negative) or len(values) != 3:
+                    raise ValueError('Invalid GPS coordinate')
+                degrees, minutes, seconds = (float(value) for value in values)
+                if not all(math.isfinite(v) for v in (degrees, minutes, seconds)) or degrees < 0 or not 0 <= minutes < 60 or not 0 <= seconds < 60:
+                    raise ValueError('Invalid GPS coordinate')
+                result = degrees + minutes / 60 + seconds / 3600
+                if result > limit:
+                    raise ValueError('Invalid GPS coordinate')
+                return -result if reference == negative else result
+            if all(key in gps for key in (1, 2, 3, 4)):
+                latitude = coordinate(gps[2], gps[1], 'N', 'S', 90)
+                longitude = coordinate(gps[4], gps[3], 'E', 'W', 180)
+        except (TypeError, ValueError, ZeroDivisionError, KeyError, OverflowError):
+            latitude = longitude = None
+        return date, source, image.width, image.height, latitude, longitude
 
-def scan(root):
-    global state
-    errors, files, unsupported, complete = [], [], 0, True
-    def walk_error(error):
-        nonlocal complete
-        complete = False
-        errors.append(str(error))
+def scan(roots):
+    if isinstance(roots, (str, Path)):
+        roots = [Path(roots)]
+    roots = [Path(root) for root in roots]
+    errors, files, unsupported = [], [], 0
+    complete = {str(root): True for root in roots}
     try:
-        for folder, dirs, names in os.walk(root, onerror=walk_error, followlinks=False):
-            excluded = {DATA / 'recycle_bin', DATA / 'deleted_photos'}
-            dirs[:] = [d for d in dirs if not (Path(folder) / d).is_symlink() and not (Path(folder) / d).resolve().is_relative_to(DATA) and (Path(folder) / d).resolve() not in excluded]
-            for name in names:
-                path = Path(folder) / name
-                if path.is_symlink():
-                    continue
-                if path.suffix.lower() in EXTENSIONS:
-                    files.append(path)
-                else:
-                    unsupported += 1
+        for root in roots:
+            if not root.is_dir():
+                complete[str(root)] = False
+                errors.append(f'{root}: folder or drive is unavailable')
+                continue
+            def walk_error(error, source=root):
+                complete[str(source)] = False
+                errors.append(str(error))
+            for folder, dirs, names in os.walk(root, onerror=walk_error, followlinks=False):
+                dirs[:] = [d for d in dirs if not (Path(folder) / d).is_symlink() and not (Path(folder) / d).resolve().is_relative_to(DATA)]
+                for name in names:
+                    path = Path(folder) / name
+                    if path.is_symlink():
+                        continue
+                    if path.suffix.lower() in EXTENSIONS:
+                        files.append((root,path))
+                    else:
+                        unsupported += 1
         state.update(total=len(files), unsupported=unsupported, message='Indexing photos')
         with closing(connect()) as c:
             seen = []
-            for path in files:
+            for root,path in files:
                 try:
                     stat = path.stat()
                     rel = str(path.relative_to(root))
-                    seen.append(rel)
-                    old = c.execute('SELECT id,size,mtime_ns FROM photos WHERE path=?', (rel,)).fetchone()
-                    if old and old['size'] == stat.st_size and old['mtime_ns'] == stat.st_mtime_ns:
+                    seen.append((str(root),rel))
+                    old = c.execute('SELECT id,size,mtime_ns,location_indexed,place_indexed,latitude,longitude FROM photos WHERE source_root=? AND relative_path=?', (str(root),rel)).fetchone()
+                    unchanged = old and old['size'] == stat.st_size and old['mtime_ns'] == stat.st_mtime_ns
+                    if unchanged and old['location_indexed'] and old['place_indexed']:
                         c.execute('UPDATE photos SET available=1 WHERE id=?', (old['id'],))
+                    elif unchanged and old['location_indexed']:
+                        place, place_indexed = photo_place(old['latitude'], old['longitude'])
+                        c.execute('UPDATE photos SET place_name=?,place_indexed=?,available=1 WHERE id=?', (place,place_indexed,old['id']))
+                    elif unchanged:
+                        _, _, _, _, latitude, longitude = photo_info(path, stat)
+                        place, place_indexed = photo_place(latitude, longitude)
+                        c.execute('UPDATE photos SET latitude=?,longitude=?,location_indexed=1,place_name=?,place_indexed=?,available=1 WHERE id=?', (latitude,longitude,place,place_indexed,old['id']))
                     else:
-                        date, source, width, height = photo_info(path, stat)
-                        c.execute('''INSERT INTO photos(path,filename,size,mtime_ns,taken_at,date_source,width,height,available)
-                            VALUES(?,?,?,?,?,?,?,?,1) ON CONFLICT(path) DO UPDATE SET filename=excluded.filename,
-                            size=excluded.size,mtime_ns=excluded.mtime_ns,taken_at=excluded.taken_at,
-                            date_source=excluded.date_source,width=excluded.width,height=excluded.height,available=1''',
-                            (rel,path.name,stat.st_size,stat.st_mtime_ns,date,source,width,height))
-                        photo_id = c.execute('SELECT id FROM photos WHERE path=?', (rel,)).fetchone()['id']
+                        date, source, width, height, latitude, longitude = photo_info(path, stat)
+                        place, place_indexed = photo_place(latitude, longitude)
+                        values = (path.name,stat.st_size,stat.st_mtime_ns,date,source,width,height,latitude,longitude,place,place_indexed)
+                        if old:
+                            c.execute('''UPDATE photos SET filename=?,size=?,mtime_ns=?,taken_at=?,date_source=?,width=?,height=?,latitude=?,longitude=?,location_indexed=1,place_name=?,place_indexed=?,available=1 WHERE id=?''', values+(old['id'],))
+                            photo_id = old['id']
+                        else:
+                            cursor = c.execute('''INSERT INTO photos(path,source_root,relative_path,filename,size,mtime_ns,taken_at,date_source,width,height,latitude,longitude,location_indexed,place_name,place_indexed,available) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,1)''', (indexed_key(root,rel),str(root),rel)+values)
+                            photo_id = cursor.lastrowid
                         for variant in ('thumb', 'preview'):
                             (PREVIEWS / f'{photo_id}-{variant}.jpg').unlink(missing_ok=True)
                     c.commit()
-                    row = c.execute('SELECT * FROM photos WHERE path=?', (rel,)).fetchone()
+                    row = c.execute('SELECT * FROM photos WHERE source_root=? AND relative_path=?', (str(root),rel)).fetchone()
                     make_preview(row, 'thumb', root)
                 except (OSError, ValueError, UnidentifiedImageError) as exc:
-                    errors.append(f'{path.name}: {exc}')
+                    complete[str(root)] = False
+                    errors.append(f'{path}: {exc}')
                 state['processed'] += 1
-            # Never mark files missing after an incomplete scan or a disconnected drive.
-            if complete and root.is_dir():
-                c.execute('CREATE TEMP TABLE seen(path TEXT PRIMARY KEY)')
-                c.executemany('INSERT OR IGNORE INTO seen VALUES(?)', ((p,) for p in seen))
-                c.execute('UPDATE photos SET available=0 WHERE path NOT IN (SELECT path FROM seen)')
-                c.commit()
-        state['message'] = 'Scan complete' if complete and root.is_dir() else 'Scan incomplete; existing index retained'
+            c.execute('CREATE TEMP TABLE seen(source_root TEXT,relative_path TEXT,PRIMARY KEY(source_root,relative_path))')
+            c.executemany('INSERT OR IGNORE INTO seen VALUES(?,?)',seen)
+            for root in roots:
+                if complete[str(root)] and root.is_dir():
+                    c.execute('''UPDATE photos SET available=0 WHERE source_root=? AND NOT EXISTS
+                        (SELECT 1 FROM seen WHERE seen.source_root=photos.source_root AND seen.relative_path=photos.relative_path)''',(str(root),))
+            c.commit()
+        state['message'] = 'Scan complete' if all(complete.values()) else 'Some folders could not be scanned; their indexes were retained'
     except Exception as exc:
         errors.append(str(exc))
         state['message'] = 'Scan failed; existing index retained'
@@ -175,10 +249,12 @@ def make_preview(row, variant, root=None):
     return target
 
 def resolve_photo(row, root=None):
-    root = root or root_path()
+    keys = row.keys()
+    root = Path(row['source_root']) if 'source_root' in keys and row['source_root'] else (root or root_path())
     if not root or not root.is_dir():
         raise HTTPException(503, 'Photo drive is unavailable')
-    path = (root / row['path']).resolve()
+    relative = row['relative_path'] if 'relative_path' in keys and row['relative_path'] else row['path']
+    path = (root / relative).resolve()
     if not path.is_relative_to(root.resolve()) or not path.is_file():
         raise HTTPException(404, 'Photo is unavailable')
     return path
@@ -192,64 +268,120 @@ def get_photo(photo_id):
 
 @app.get('/api/status')
 def status():
+    roots = configured_roots()
     root = root_path()
     with closing(connect()) as c:
         count = c.execute('SELECT count(*) FROM photos WHERE available=1').fetchone()[0]
-    return {**state, 'folder': str(root) if root else '', 'drive_available': bool(root and root.is_dir()), 'count': count,
+        location_pending = c.execute('SELECT count(*) FROM photos WHERE available=1 AND location_indexed=0').fetchone()[0]
+        place_pending = c.execute('SELECT count(*) FROM photos WHERE available=1 AND place_indexed=0').fetchone()[0]
+    return {**state, 'folder': str(roots[0]) if roots else '', 'folders': [str(r) for r in roots],
+            'unavailable_folders': [str(r) for r in roots if not r.is_dir()], 'drive_available': any(r.is_dir() for r in roots), 'count': count,
+            'location_pending': location_pending, 'place_pending': place_pending,
+            'place_lookup_available': importlib.util.find_spec('geonamescache') is not None,
             'recycle_folder': 'recycle_bin' if root else '',
             'deleted_folder': 'deleted_photos' if root else ''}
 
 @app.post('/api/config')
 def configure(payload: dict):
-    folder = payload.get('folder', '')
-    if not isinstance(folder, str) or not folder.strip():
-        raise HTTPException(400, 'Enter a folder path')
-    root = Path(folder).expanduser().resolve()
-    if not root.is_dir():
-        raise HTTPException(400, 'Folder does not exist or is not accessible')
-    if DATA == root or DATA.is_relative_to(root) or root.is_relative_to(DATA):
-        raise HTTPException(400, 'Choose a folder that does not contain the application data folder')
-    if any(root.is_relative_to(storage_folder(root, name)) for name in ('recycle_bin', 'deleted_photos')):
-        raise HTTPException(400, 'Choose a folder outside recycle_bin and deleted_photos')
+    folders = payload.get('folders')
+    if folders is None:
+        folders = [payload.get('folder', '')]
+    if not isinstance(folders,list) or not folders or any(not isinstance(f,str) or not f.strip() for f in folders):
+        raise HTTPException(400, 'Choose at least one folder')
+    previous = configured_roots()
+    roots = []
+    for folder in folders:
+        root = Path(folder).expanduser().resolve()
+        if not root.is_dir() and root not in previous:
+            raise HTTPException(400, f'Folder is not accessible: {root}')
+        if root.is_relative_to(DATA):
+            raise HTTPException(400, 'Choose folders outside the application data folder')
+        if any(root == other or root.is_relative_to(other) or other.is_relative_to(root) for other in roots):
+            raise HTTPException(400, 'Choose distinct folders that do not contain one another')
+        roots.append(root)
     with lock:
-        if state['running']:
+        if state['running'] or state.get('face_running'):
             raise HTTPException(409, 'Wait for the current scan to finish')
-        previous = root_path()
-        if previous and previous.resolve() != root:
-            with closing(connect()) as c:
-                c.execute('DELETE FROM photos')
-                c.commit()
-            for file in PREVIEWS.glob('*.jpg'):
-                file.unlink(missing_ok=True)
-        CONFIG.write_text(json.dumps({'folder': str(root)}), encoding='utf-8')
-    return {'folder': str(root)}
+        with closing(connect()) as c:
+            for old in previous:
+                if old not in roots:
+                    c.execute('UPDATE photos SET available=0 WHERE source_root=?', (str(old),))
+            c.commit()
+        CONFIG.write_text(json.dumps({'folder': str(roots[0]), 'folders': [str(root) for root in roots]}), encoding='utf-8')
+    return {'folder': str(roots[0]), 'folders': [str(root) for root in roots]}
+
+@app.get('/api/folders')
+def browse_folders(path: str = ''):
+    if not path:
+        if os.name == 'nt':
+            import ctypes
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            drives = [f'{chr(65+i)}:\\' for i in range(26) if mask & (1 << i)]
+            return {'path': '', 'parent': None, 'folders': [{'name': drive, 'path': drive} for drive in drives]}
+        return {'path': '', 'parent': None, 'folders': [{'name': '/', 'path': '/'}]}
+    folder = Path(path).expanduser().resolve()
+    if not folder.is_dir():
+        raise HTTPException(404, 'Folder is unavailable')
+    try:
+        entries = []
+        with os.scandir(folder) as contents:
+            for entry in contents:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        entries.append({'name': entry.name, 'path': str(folder / entry.name)})
+                except OSError:
+                    continue
+        entries.sort(key=lambda entry: entry['name'].casefold())
+    except OSError as exc:
+        raise HTTPException(403, f'Cannot read folder: {exc}') from exc
+    parent = str(folder.parent) if folder.parent != folder else ''
+    return {'path': str(folder), 'parent': parent, 'folders': entries}
 
 @app.post('/api/scan')
 def start_scan():
-    root = root_path()
-    if not root or not root.is_dir():
+    roots = configured_roots()
+    if not roots or not any(root.is_dir() for root in roots):
         raise HTTPException(400, 'Configure an available photo folder first')
     with lock:
-        if state['running']:
+        if state['running'] or state.get('face_running'):
             raise HTTPException(409, 'Scan already running')
         state.update(running=True, processed=0, total=0, errors=[], unsupported=0, message='Finding photos')
-        threading.Thread(target=scan, args=(root,), daemon=True).start()
+        threading.Thread(target=scan, args=(roots,), daemon=True).start()
     return {'started': True}
 
+DateGroup = Literal['All','Day','Week','Month','Year']
+
+def photo_order(sort, group):
+    orders = {'date_desc': 'taken_at IS NULL, taken_at DESC, id DESC',
+              'date_asc': 'taken_at IS NULL, taken_at ASC, id ASC',
+              'location': 'CASE WHEN latitude IS NULL OR longitude IS NULL THEN 2 WHEN place_name IS NULL THEN 1 ELSE 0 END, place_name COLLATE NOCASE, taken_at DESC, id DESC'}
+    if sort == 'location' and group != 'All':
+        buckets = {'Day': "substr(taken_at,1,10)", 'Week': "date(substr(taken_at,1,10), '-' || ((CAST(strftime('%w', substr(taken_at,1,10)) AS INTEGER)+6)%7) || ' days')",
+                   'Month': "substr(taken_at,1,7)", 'Year': "substr(taken_at,1,4)"}
+        return f"taken_at IS NULL, {buckets[group]} DESC, " + orders['location']
+    return orders[sort]
+
 @app.get('/api/photos')
-def photos(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=200)):
+def photos(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=200), sort: Literal['date_desc','date_asc','location'] = 'date_desc', group: DateGroup = 'All'):
     with closing(connect()) as c:
-        rows = c.execute('SELECT id,filename,taken_at,date_source,width,height FROM photos WHERE available=1 ORDER BY taken_at IS NULL, taken_at DESC, id DESC LIMIT ? OFFSET ?', (limit, offset)).fetchall()
+        rows = c.execute(f'SELECT id,filename,taken_at,date_source,width,height,latitude,longitude,place_name FROM photos WHERE available=1 ORDER BY {photo_order(sort,group)} LIMIT ? OFFSET ?', (limit, offset)).fetchall()
     return [dict(row) for row in rows]
 
 @app.get('/api/jump')
-def jump(date: str):
+def jump(date: str, sort: Literal['date_desc','date_asc','location'] = 'date_desc', group: DateGroup = 'All'):
     try:
         datetime.strptime(date, '%Y-%m')
     except ValueError:
         raise HTTPException(400, 'Use a year and month')
     with closing(connect()) as c:
-        offset = c.execute('SELECT count(*) FROM photos WHERE available=1 AND taken_at >= ?', (date + '-32',)).fetchone()[0]
+        if sort == 'location':
+            row = c.execute(f'''SELECT position FROM (SELECT taken_at, ROW_NUMBER() OVER (ORDER BY {photo_order(sort,group)})-1 AS position FROM photos WHERE available=1)
+                WHERE substr(taken_at,1,7)=? ORDER BY position LIMIT 1''', (date,)).fetchone()
+            return {'offset': row['position'] if row else 0, 'found': bool(row)}
+        if sort == 'date_asc':
+            offset = c.execute('SELECT count(*) FROM photos WHERE available=1 AND taken_at < ?', (date + '-01',)).fetchone()[0]
+        else:
+            offset = c.execute('SELECT count(*) FROM photos WHERE available=1 AND taken_at >= ?', (date + '-32',)).fetchone()[0]
     return {'offset': offset}
 
 @app.get('/api/photos/{photo_id}/{variant}')
@@ -315,17 +447,19 @@ def move_library_photos(payload, folder_name):
     root = checked_root()
     moved, errors = [], []
     with lock:
-        if state['running']:
+        if state['running'] or state.get('face_running'):
             raise HTTPException(409, 'Wait for the scan to finish before moving photos')
         destination = storage_folder(root, folder_name)
         for photo_id in dict.fromkeys(ids):
             try:
                 row = get_photo(photo_id)
                 path = resolve_photo(row, root)
+                photo_root = Path(row['source_root']) if row['source_root'] else root
+                relative_path = row['relative_path'] or row['path']
                 recorded = []
                 def remember_origin(target):
                     with closing(connect()) as c:
-                        c.execute('INSERT INTO hidden_origins(hidden_name,library_root,original_path) VALUES(?,?,?)', (target.name, str(root), row['path']))
+                        c.execute('INSERT INTO hidden_origins(hidden_name,library_root,original_path) VALUES(?,?,?)', (target.name, str(photo_root), relative_path))
                         c.commit()
                     recorded.append(target.name)
                 try:
@@ -338,6 +472,13 @@ def move_library_photos(payload, folder_name):
                     raise
                 with closing(connect()) as c:
                     c.execute('UPDATE photos SET available=0 WHERE id=?', (photo_id,))
+                    c.execute('DELETE FROM person_order WHERE face_id IN (SELECT id FROM detected_faces WHERE photo_id=?)', (photo_id,))
+                    c.execute('DELETE FROM person_covers WHERE face_id IN (SELECT id FROM detected_faces WHERE photo_id=?)', (photo_id,))
+                    c.execute('DELETE FROM ignored_faces WHERE face_id IN (SELECT id FROM detected_faces WHERE photo_id=?)', (photo_id,))
+                    c.execute('DELETE FROM face_separations WHERE face_id IN (SELECT id FROM detected_faces WHERE photo_id=?) OR other_face_id IN (SELECT id FROM detected_faces WHERE photo_id=?)', (photo_id,photo_id))
+                    c.execute('DELETE FROM manual_face_groups WHERE face_id IN (SELECT id FROM detected_faces WHERE photo_id=?)', (photo_id,))
+                    c.execute('DELETE FROM detected_faces WHERE photo_id=?', (photo_id,))
+                    c.execute('DELETE FROM face_scan_results WHERE photo_id=?', (photo_id,))
                     c.commit()
                 if folder_name == 'hidden':
                     for variant in ('thumb', 'preview'):
@@ -362,8 +503,8 @@ def list_storage(name):
             continue
         try:
             stat = path.stat()
-            date, source, width, height = photo_info(path, stat)
-            result.append({'id': path.name, 'filename': path.name, 'taken_at': date, 'date_source': source, 'width': width, 'height': height})
+            date, source, width, height, latitude, longitude = photo_info(path, stat)
+            result.append({'id': path.name, 'filename': path.name, 'taken_at': date, 'date_source': source, 'width': width, 'height': height, 'latitude': latitude, 'longitude': longitude})
         except (OSError, ValueError, UnidentifiedImageError):
             continue
     return sorted(result, key=lambda p: p['taken_at'] or '', reverse=True)
@@ -468,7 +609,7 @@ def unhide_photos(payload: dict, request: Request):
         raise HTTPException(400, 'Choose at least one photo')
     moved, errors = [], []
     with lock:
-        if state['running']:
+        if state['running'] or state.get('face_running'):
             raise HTTPException(409, 'Wait for the scan to finish before unhiding photos')
         for name in dict.fromkeys(names):
             try:
@@ -488,16 +629,17 @@ def unhide_photos(payload: dict, request: Request):
                 target = move_without_overwrite(source, original.parent, original.name)
                 with closing(connect()) as c:
                     c.execute('DELETE FROM hidden_origins WHERE hidden_name=?', (name,))
-                    current = root_path()
-                    if current and current.resolve() == root.resolve():
+                    if root.resolve() in [r.resolve() for r in configured_roots()]:
                         stat = target.stat()
-                        date, date_source, width, height = photo_info(target, stat)
+                        date, date_source, width, height, latitude, longitude = photo_info(target, stat)
+                        place, place_indexed = photo_place(latitude, longitude)
                         rel = str(target.relative_to(root.resolve()))
-                        c.execute('''INSERT INTO photos(path,filename,size,mtime_ns,taken_at,date_source,width,height,available)
-                            VALUES(?,?,?,?,?,?,?,?,1) ON CONFLICT(path) DO UPDATE SET filename=excluded.filename,
-                            size=excluded.size,mtime_ns=excluded.mtime_ns,taken_at=excluded.taken_at,
-                            date_source=excluded.date_source,width=excluded.width,height=excluded.height,available=1''',
-                            (rel,target.name,stat.st_size,stat.st_mtime_ns,date,date_source,width,height))
+                        values = (target.name,stat.st_size,stat.st_mtime_ns,date,date_source,width,height,latitude,longitude,place,place_indexed)
+                        old = c.execute('SELECT id FROM photos WHERE source_root=? AND relative_path=?', (str(root),rel)).fetchone()
+                        if old:
+                            c.execute('''UPDATE photos SET filename=?,size=?,mtime_ns=?,taken_at=?,date_source=?,width=?,height=?,latitude=?,longitude=?,location_indexed=1,place_name=?,place_indexed=?,available=1 WHERE id=?''', values+(old['id'],))
+                        else:
+                            c.execute('''INSERT INTO photos(path,source_root,relative_path,filename,size,mtime_ns,taken_at,date_source,width,height,latitude,longitude,location_indexed,place_name,place_indexed,available) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,1)''', (indexed_key(root,rel),str(root),rel)+values)
                     c.commit()
                 moved.append({'name': name, 'filename': target.name})
             except (HTTPException, OSError, sqlite3.Error, ValueError) as exc:
@@ -520,3 +662,7 @@ def archive_recycled(payload: dict):
             except (HTTPException, OSError) as exc:
                 errors.append({'name': name, 'message': str(exc.detail if isinstance(exc, HTTPException) else exc)})
     return {'moved': moved, 'errors': errors, 'destination': str(destination)}
+
+# Register face-search routes after the library helpers are defined.
+from backend import faces
+faces.install(app, globals())
