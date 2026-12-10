@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -56,6 +57,7 @@ state = {
 }
 lock = threading.Lock()
 scan_cancel = threading.Event()
+scan_pause = threading.Event()
 
 
 class ScanStopped(Exception):
@@ -65,6 +67,17 @@ class ScanStopped(Exception):
 def check_scan_stopped():
     if scan_cancel.is_set():
         raise ScanStopped()
+
+
+def check_scan_control():
+    check_scan_stopped()
+    if scan_pause.is_set():
+        state.update(paused=True, pause_requested=False)
+        while scan_pause.is_set():
+            if scan_cancel.wait(0.1):
+                raise ScanStopped()
+        state.update(paused=False, pause_requested=False)
+    check_scan_stopped()
 
 
 def connect():
@@ -106,6 +119,10 @@ with closing(connect()) as c:
     c.execute(
         "CREATE TABLE IF NOT EXISTS issues (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, category TEXT NOT NULL, message TEXT NOT NULL, dismissed INTEGER NOT NULL DEFAULT 0)"
     )
+    c.execute("CREATE TABLE IF NOT EXISTS scan_resume (id INTEGER PRIMARY KEY CHECK(id=1), roots TEXT NOT NULL, media TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS scan_undo (photo_id INTEGER PRIMARY KEY, original TEXT)")
+    # An interrupted scan's committed progress is the baseline for the next run.
+    c.execute("DELETE FROM scan_undo")
     c.commit()
 
 
@@ -152,6 +169,14 @@ def create_issue(payload: dict):
 def dismiss_issue(issue_id: int):
     with closing(connect()) as c:
         c.execute("UPDATE issues SET dismissed=1 WHERE id=?", (issue_id,))
+        c.commit()
+    return {"dismissed": True}
+
+
+@app.post("/api/issues/dismiss-all")
+def dismiss_all_issues():
+    with closing(connect()) as c:
+        c.execute("UPDATE issues SET dismissed=1 WHERE dismissed=0")
         c.commit()
     return {"dismissed": True}
 
@@ -302,11 +327,10 @@ def scan(roots, media="all"):
         roots = [Path(roots)]
     roots = [Path(root) for root in roots]
     errors, files, unsupported = [], [], 0
-    changed_previews = set()
     complete = {str(root): True for root in roots}
     try:
         for root in roots:
-            check_scan_stopped()
+            check_scan_control()
             if not root.is_dir():
                 complete[str(root)] = False
                 errors.append(f"{root}: folder or drive is unavailable")
@@ -319,7 +343,7 @@ def scan(roots, media="all"):
             for folder, dirs, names in os.walk(
                 root, onerror=walk_error, followlinks=False
             ):
-                check_scan_stopped()
+                check_scan_control()
                 state["current_file"] = Path(folder).name or str(root)
                 dirs[:] = [
                     d
@@ -328,8 +352,10 @@ def scan(roots, media="all"):
                     and not (Path(folder) / d).resolve().is_relative_to(DATA)
                 ]
                 for name in names:
-                    check_scan_stopped()
+                    check_scan_control()
                     state["current_file"] = name
+                    if name.startswith("._"):
+                        continue
                     path = Path(folder) / name
                     if path.is_symlink():
                         continue
@@ -351,18 +377,46 @@ def scan(roots, media="all"):
                 "video": "Indexing videos",
             }[media],
         )
+        def prepare_file(item):
+            root, path = item
+            try:
+                stat = path.stat()
+                rel = str(path.relative_to(root))
+                with closing(connect()) as lookup:
+                    old = lookup.execute("SELECT size,mtime_ns,location_indexed,place_indexed FROM photos WHERE source_root=? AND relative_path=?", (str(root), rel)).fetchone()
+                unchanged = old and old["size"] == stat.st_size and old["mtime_ns"] == stat.st_mtime_ns
+                needs_metadata = not unchanged or not old["location_indexed"]
+                return stat, media_info(path, stat) if needs_metadata else None, None
+            except Exception as exc:
+                return None, None, exc
+
+        def prepared_files():
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="media-scan") as pool:
+                for start in range(0, len(files), 2):
+                    check_scan_control()
+                    batch = files[start:start + 2]
+                    state["current_file"] = batch[0][1].name
+                    prepared = list(pool.map(prepare_file, batch))
+                    for item, result in zip(batch, prepared):
+                        yield *item, result
+
         with closing(connect()) as c:
             seen = []
             try:
-                for root, path in files:
-                    check_scan_stopped()
+                for root, path, prepared in prepared_files():
+                    check_scan_control()
                     state["current_file"] = path.name
                     try:
-                        stat = path.stat()
+                        stat, prepared_metadata, preparation_error = prepared
+                        if preparation_error:
+                            raise preparation_error
+                        latest_stat = path.stat()
+                        if stat.st_size != latest_stat.st_size or stat.st_mtime_ns != latest_stat.st_mtime_ns:
+                            stat, prepared_metadata = latest_stat, None
                         rel = str(path.relative_to(root))
                         seen.append((str(root), rel))
                         old = c.execute(
-                            "SELECT id,size,mtime_ns,location_indexed,place_indexed,latitude,longitude FROM photos WHERE source_root=? AND relative_path=?",
+                            "SELECT * FROM photos WHERE source_root=? AND relative_path=?",
                             (str(root), rel),
                         ).fetchone()
                         unchanged = (
@@ -370,14 +424,17 @@ def scan(roots, media="all"):
                             and old["size"] == stat.st_size
                             and old["mtime_ns"] == stat.st_mtime_ns
                         )
+                        if old and not (unchanged and old["location_indexed"] and old["place_indexed"] and old["available"]):
+                            c.execute("INSERT OR IGNORE INTO scan_undo(photo_id,original) VALUES(?,?)", (old["id"], json.dumps(dict(old))))
                         if (
                             unchanged
                             and old["location_indexed"]
                             and old["place_indexed"]
                         ):
-                            c.execute(
-                                "UPDATE photos SET available=1 WHERE id=?", (old["id"],)
-                            )
+                            if not old["available"]:
+                                c.execute(
+                                    "UPDATE photos SET available=1 WHERE id=?", (old["id"],)
+                                )
                         elif unchanged and old["location_indexed"]:
                             place, place_indexed = photo_place(
                                 old["latitude"], old["longitude"]
@@ -387,9 +444,7 @@ def scan(roots, media="all"):
                                 (place, place_indexed, old["id"]),
                             )
                         elif unchanged:
-                            _, _, _, _, latitude, longitude, _, _, _, _ = media_info(
-                                path, stat
-                            )
+                            _, _, _, _, latitude, longitude, _, _, _, _ = prepared_metadata or media_info(path, stat)
                             place, place_indexed = photo_place(latitude, longitude)
                             c.execute(
                                 "UPDATE photos SET latitude=?,longitude=?,location_indexed=1,place_name=?,place_indexed=?,available=1 WHERE id=?",
@@ -407,7 +462,7 @@ def scan(roots, media="all"):
                                 duration,
                                 video_codec,
                                 audio_codec,
-                            ) = media_info(path, stat)
+                            ) = prepared_metadata or media_info(path, stat)
                             place, place_indexed = photo_place(latitude, longitude)
                             values = (
                                 path.name,
@@ -438,7 +493,7 @@ def scan(roots, media="all"):
                                     (indexed_key(root, rel), str(root), rel) + values,
                                 )
                                 photo_id = cursor.lastrowid
-                            changed_previews.add(photo_id)
+                                c.execute("INSERT INTO scan_undo(photo_id,original) VALUES(?,NULL)", (photo_id,))
                             for variant in ("thumb", "preview"):
                                 (PREVIEWS / f"{photo_id}-{variant}.jpg").unlink(
                                     missing_ok=True
@@ -447,27 +502,48 @@ def scan(roots, media="all"):
                             "SELECT * FROM photos WHERE source_root=? AND relative_path=?",
                             (str(root), rel),
                         ).fetchone()
+                        # Commit each indexed item before potentially slow thumbnail generation.
+                        c.commit()
                         make_preview(row, "thumb", root)
-                    except (OSError, ValueError, UnidentifiedImageError) as exc:
+                    except sqlite3.Error:
+                        raise
+                    except Exception as exc:
+                        c.rollback()
                         complete[str(root)] = False
                         errors.append(f"{path}: {exc}")
                     state["processed"] += 1
-                with lock:
-                    check_scan_stopped()
-                    state.update(
-                        scan_phase="finalizing",
-                        current_file="",
-                        message="Finishing scan",
-                    )
+                while True:
+                    check_scan_control()
+                    with lock:
+                        check_scan_stopped()
+                        if scan_pause.is_set():
+                            continue
+                        state.update(
+                            scan_phase="finalizing",
+                            current_file="",
+                            message="Finishing scan",
+                        )
+                        break
             except ScanStopped:
                 if state.get("cancel_mode") == "discard":
                     c.rollback()
-                    for photo_id in changed_previews:
+                    undo = c.execute("SELECT photo_id,original FROM scan_undo").fetchall()
+                    columns = [r[1] for r in c.execute("PRAGMA table_info(photos)") if r[1] != "id"]
+                    for entry in undo:
+                        if entry["original"] is None:
+                            c.execute("DELETE FROM photos WHERE id=?", (entry["photo_id"],))
+                        else:
+                            original = json.loads(entry["original"])
+                            c.execute("UPDATE photos SET " + ",".join(f"{name}=?" for name in columns) + " WHERE id=?", [original[name] for name in columns] + [entry["photo_id"]])
+                    c.execute("DELETE FROM scan_undo")
+                    c.execute("DELETE FROM scan_resume")
+                    for entry in undo:
                         for variant in ("thumb", "preview"):
-                            (PREVIEWS / f"{photo_id}-{variant}.jpg").unlink(
-                                missing_ok=True
-                            )
+                            (PREVIEWS / f"{entry['photo_id']}-{variant}.jpg").unlink(missing_ok=True)
+                    c.commit()
                 else:
+                    c.commit()
+                    c.execute("DELETE FROM scan_undo")
                     c.commit()
                 raise
             c.execute(
@@ -481,6 +557,8 @@ def scan(roots, media="all"):
                         (SELECT 1 FROM seen WHERE seen.source_root=photos.source_root AND seen.relative_path=photos.relative_path)""",
                         (str(root), media, media),
                     )
+            c.execute("DELETE FROM scan_undo")
+            c.execute("DELETE FROM scan_resume")
             c.commit()
         state["message"] = (
             "Scan complete"
@@ -495,13 +573,14 @@ def scan(roots, media="all"):
         )
     except Exception as exc:
         errors.append(str(exc))
-        state["message"] = "Scan failed; existing index retained"
+        state["message"] = "Scan failed; indexed progress retained. Resume to continue."
     finally:
         try:
             record_issues("Library scan", errors)
         finally:
+            elapsed = time.monotonic() - state.get("started_monotonic", time.monotonic())
             state.update(
-                running=False, errors=errors, scan_phase="idle", current_file=""
+                running=False, errors=errors, scan_phase="idle", current_file="", paused=False, pause_requested=False, elapsed_seconds=elapsed
             )
 
 
@@ -513,6 +592,8 @@ def make_preview(row, variant, root=None):
         with (
             video.poster(source) if video.is_video(source) else Image.open(source)
         ) as image:
+            if variant == "thumb" and image.format == "JPEG":
+                image.draft("RGB", (320, 320))
             image = ImageOps.exif_transpose(image)
             image.thumbnail((320, 320) if variant == "thumb" else (1920, 1920))
             if image.mode != "RGB":
@@ -575,46 +656,40 @@ def status():
     roots = configured_roots()
     root = root_path()
     with closing(connect()) as c:
-        count = c.execute("SELECT count(*) FROM photos WHERE available=1").fetchone()[0]
-        photo_count = c.execute(
-            "SELECT count(*) FROM photos WHERE available=1 AND media_type='photo'"
-        ).fetchone()[0]
-        video_count = c.execute(
-            "SELECT count(*) FROM photos WHERE available=1 AND media_type='video'"
-        ).fetchone()[0]
-        location_pending = c.execute(
-            "SELECT count(*) FROM photos WHERE available=1 AND location_indexed=0"
-        ).fetchone()[0]
-        place_pending = c.execute(
-            "SELECT count(*) FROM photos WHERE available=1 AND place_indexed=0"
-        ).fetchone()[0]
-        photo_location_pending = c.execute(
-            "SELECT count(*) FROM photos WHERE available=1 AND media_type='photo' AND (location_indexed=0 OR place_indexed=0)"
-        ).fetchone()[0]
-        video_location_pending = c.execute(
-            "SELECT count(*) FROM photos WHERE available=1 AND media_type='video' AND (location_indexed=0 OR place_indexed=0)"
-        ).fetchone()[0]
+        counts = c.execute("""SELECT COUNT(*) AS count,
+            COUNT(CASE WHEN media_type='photo' THEN 1 END) AS photo_count,
+            COUNT(CASE WHEN media_type='video' THEN 1 END) AS video_count,
+            COUNT(CASE WHEN location_indexed=0 THEN 1 END) AS location_pending,
+            COUNT(CASE WHEN place_indexed=0 THEN 1 END) AS place_pending,
+            COUNT(CASE WHEN media_type='photo' AND (location_indexed=0 OR place_indexed=0) THEN 1 END) AS photo_location_pending,
+            COUNT(CASE WHEN media_type='video' AND (location_indexed=0 OR place_indexed=0) THEN 1 END) AS video_location_pending
+            FROM photos WHERE available=1""").fetchone()
         pending_issues = [
             dict(row)
             for row in c.execute(
-                "SELECT id, created_at, category, message, dismissed FROM issues WHERE dismissed=0 ORDER BY created_at DESC, id DESC"
+                "SELECT id, created_at, category, message, dismissed FROM issues WHERE dismissed=0 ORDER BY created_at DESC, id DESC LIMIT 1"
             )
         ]
+        pending_issue_count = c.execute("SELECT count(*) FROM issues WHERE dismissed=0").fetchone()[0]
+        resume = c.execute("SELECT roots,media FROM scan_resume WHERE id=1").fetchone()
     return {
         **state,
         "folder": str(roots[0]) if roots else "",
         "folders": [str(r) for r in roots],
         "unavailable_folders": [str(r) for r in roots if not r.is_dir()],
         "drive_available": any(r.is_dir() for r in roots),
-        "count": count,
-        "photo_count": photo_count,
-        "video_count": video_count,
+        "count": counts["count"],
+        "photo_count": counts["photo_count"],
+        "video_count": counts["video_count"],
         "scan_filter_version": 1,
         "pending_issues": pending_issues,
-        "location_pending": location_pending,
-        "place_pending": place_pending,
-        "photo_location_pending": photo_location_pending,
-        "video_location_pending": video_location_pending,
+        "pending_issue_count": pending_issue_count,
+        "elapsed_seconds": max(0, time.monotonic() - state["started_monotonic"]) if state.get("running") and state.get("started_monotonic") is not None else state.get("elapsed_seconds", 0),
+        "resume_media": resume["media"] if resume and json.loads(resume["roots"]) == [str(r) for r in roots] else None,
+        "location_pending": counts["location_pending"],
+        "place_pending": counts["place_pending"],
+        "photo_location_pending": counts["photo_location_pending"],
+        "video_location_pending": counts["video_location_pending"],
         "place_lookup_available": importlib.util.find_spec("geonamescache") is not None,
         "recycle_folder": "recycle_bin" if root else "",
         "deleted_folder": "deleted_photos" if root else "",
@@ -712,7 +787,12 @@ def start_scan(media: Literal["all", "photo", "video"] = "all"):
     with lock:
         if state["running"] or state.get("face_running"):
             raise HTTPException(409, "Scan already running")
+        with closing(connect()) as c:
+            c.execute("DELETE FROM scan_undo")
+            c.execute("INSERT OR REPLACE INTO scan_resume(id,roots,media) VALUES(1,?,?)", (json.dumps([str(r) for r in roots]), media))
+            c.commit()
         scan_cancel.clear()
+        scan_pause.clear()
         state.update(
             running=True,
             processed=0,
@@ -721,6 +801,10 @@ def start_scan(media: Literal["all", "photo", "video"] = "all"):
             current_file="",
             scan_phase="finding",
             cancel_mode=None,
+            paused=False,
+            pause_requested=False,
+            started_monotonic=time.monotonic(),
+            elapsed_seconds=0,
             errors=[],
             unsupported=0,
             message={
@@ -731,6 +815,26 @@ def start_scan(media: Literal["all", "photo", "video"] = "all"):
         )
         threading.Thread(target=scan, args=(roots, media), daemon=True).start()
     return {"started": True, "media": media}
+
+
+@app.post("/api/scan/pause")
+def pause_scan():
+    with lock:
+        if not state["running"] or state.get("scan_phase") == "finalizing" or scan_cancel.is_set():
+            raise HTTPException(409, "The scan cannot be paused now")
+        scan_pause.set()
+        state["pause_requested"] = True
+    return {"pause_requested": True}
+
+
+@app.post("/api/scan/resume")
+def resume_scan():
+    with lock:
+        if not state["running"] or not scan_pause.is_set() or scan_cancel.is_set():
+            raise HTTPException(409, "The scan is not paused")
+        scan_pause.clear()
+        state.update(paused=False, pause_requested=False)
+    return {"resumed": True}
 
 
 @app.post("/api/scan/stop")

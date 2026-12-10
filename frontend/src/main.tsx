@@ -38,11 +38,16 @@ type Issue = {
   dismissed: number;
 };
 type Status = {
+  elapsed_seconds?: number;
+  paused?: boolean;
+  pause_requested?: boolean;
   cancel_mode?: "keep" | "discard" | null;
   scan_phase?: "finding" | "indexing" | "finalizing" | "idle";
   discovered?: number;
   current_file?: string;
   pending_issues?: Issue[];
+  pending_issue_count?: number;
+  resume_media?: MediaFilter | null;
   folder: string;
   folders: string[];
   unavailable_folders: string[];
@@ -73,6 +78,9 @@ type Face = {
 };
 type IgnoredFace = { id: number; photo_id: number; filename: string };
 type FaceStatus = {
+  elapsed_seconds?: number;
+  paused?: boolean;
+  pause_requested?: boolean;
   running: boolean;
   processed: number;
   total: number;
@@ -90,6 +98,10 @@ type PhotoSort =
   | "size_asc";
 type MediaFilter = "all" | "photo" | "video";
 type Row = { title: string; photos: Photo[] };
+const elapsedLabel = (seconds = 0) => {
+  const total = Math.max(0, Math.floor(seconds));
+  return `${String(Math.floor(total / 3600)).padStart(2, "0")}:${String(Math.floor(total / 60) % 60).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+};
 const api = "/api";
 const sizeLabel = (size?: number) => {
   if (size == null) return "";
@@ -308,14 +320,7 @@ function App() {
       setError(e instanceof Error ? e.message : String(e));
     }
   }
-  async function dismissIssue(id: number) {
-    try {
-      await request(`/issues/${id}/dismiss`, { method: "POST" });
-      await refresh();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  }
+
 
   useEffect(() => {
     const resize = () => setWidth(window.innerWidth);
@@ -734,7 +739,7 @@ function App() {
       await refresh();
     }
   }
-  async function rescan() {
+  async function rescan(selected: MediaFilter = mediaFilter) {
     try {
       setError("");
       const server: Status = await request("/status");
@@ -745,10 +750,10 @@ function App() {
         return;
       }
       const result: { media?: MediaFilter } = await request(
-        `/scan?media=${mediaFilter}`,
+        `/scan?media=${selected}`,
         { method: "POST" },
       );
-      if (result.media !== mediaFilter)
+      if (result.media !== selected)
         throw new Error(
           "The backend did not confirm the selected media type. Restart it and try again.",
         );
@@ -1121,7 +1126,7 @@ function App() {
               {view === "library" && (
                 <button
                   className="rescan"
-                  onClick={rescan}
+                  onClick={() => rescan()}
                   disabled={!status?.folder || status.running}
                   title={
                     mediaFilter === "all"
@@ -1295,7 +1300,7 @@ function App() {
       {status?.running && (
         <div className="notice scan-progress" role="status">
           <div className="scan-progress-heading">
-            <strong>{status.message}</strong>
+            <strong>{status.pause_requested ? "Pausing after current item…" : status.paused ? "Scan paused" : status.message}</strong>
             <span>
               {status.scan_phase === "finding"
                 ? `${(status.discovered || 0).toLocaleString()} found`
@@ -1319,7 +1324,23 @@ function App() {
               {status.current_file}
             </div>
           )}
+          <div className="scan-current">Elapsed: {elapsedLabel(status.elapsed_seconds)} (includes pauses)</div>
           <div className="scan-actions">
+            <button
+              className="rescan"
+              disabled={!!status.cancel_mode || !!status.pause_requested || status.scan_phase === "finalizing"}
+              onClick={async () => {
+                try {
+                  await request(status.paused ? "/scan/resume" : "/scan/pause", { method: "POST" });
+                  await refresh();
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : String(e));
+                  await refresh();
+                }
+              }}
+            >
+              {status.paused ? "Resume scan" : "Pause scan"}
+            </button>
             <button
               className="rescan"
               disabled={
@@ -1375,19 +1396,8 @@ function App() {
             Select All to sort the entire library by size.
           </div>
         )}
-      {status?.pending_issues?.map((issue) => (
-        <div className="notice error issue-notice" role="alert" key={issue.id}>
-          <span>
-            <strong>{issue.category}:</strong> {issue.message}
-          </span>
-          <button
-            aria-label="Dismiss issue"
-            onClick={() => dismissIssue(issue.id)}
-          >
-            ×
-          </button>
-        </div>
-      ))}
+      {!status?.running && status?.resume_media && <div className="notice" role="status">The previous scan did not finish. Completed items were saved. <button onClick={() => rescan(status.resume_media!)}>Resume scan</button></div>}
+      {!!status?.pending_issue_count && <div className="notice error issue-notice" role="alert"><span>{status.pending_issue_count.toLocaleString()} scan issue(s). <button onClick={openIssues}>View issues</button></span><button aria-label="Dismiss all issue notifications" onClick={async()=>{try{await request('/issues/dismiss-all',{method:'POST'});await refresh()}catch(e){setError(e instanceof Error?e.message:String(e))}}}>×</button></div>}
       {faceMode === "choose" && (
         <div className="people-screen">
           <div className="people-intro">
@@ -1494,9 +1504,11 @@ function App() {
             </button>
           </div>
           {faceStatus?.running && (
-            <div className="notice">
-              {faceStatus.message} · {faceStatus.processed} /{" "}
-              {faceStatus.total || "…"}
+            <div className="notice scan-progress" role="status">
+              <div className="scan-progress-heading"><strong>{faceStatus.pause_requested ? "Pausing after current items…" : faceStatus.paused ? "Face scan paused" : faceStatus.message}</strong><span>{faceStatus.processed.toLocaleString()} / {faceStatus.total || "…"}</span></div>
+              {faceStatus.total > 0 ? <progress aria-label="Face scan progress" value={faceStatus.processed} max={faceStatus.total}/> : <progress aria-label="Face scan in progress"/>}
+              <div className="scan-current">Elapsed: {elapsedLabel(faceStatus.elapsed_seconds)} (includes pauses)</div>
+              <div className="scan-actions"><button className="rescan" disabled={faceStatus.pause_requested} onClick={async()=>{try{await request(faceStatus.paused ? "/faces/scan/resume" : "/faces/scan/pause",{method:"POST"});await refreshFaces()}catch(e){setError(e instanceof Error?e.message:String(e));await refreshFaces()}}}>{faceStatus.paused ? "Resume face scan" : "Pause face scan"}</button></div>
             </div>
           )}
           <div className="faces-grid">
@@ -1808,7 +1820,7 @@ function App() {
             {faceMode === "off" &&
               view === "library" &&
               (mediaFilter === "all" ? (
-                <button className="primary" onClick={rescan}>
+                <button className="primary" onClick={() => rescan()}>
                   Scan for photos &amp; videos
                 </button>
               ) : (

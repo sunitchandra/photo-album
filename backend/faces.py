@@ -1,10 +1,12 @@
 """Opt-in, local face indexing and exemplar-based photo search."""
 
 import io
+import os
 import sqlite3
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -22,6 +24,15 @@ progress = {
     "message": "Not scanned yet",
 }
 
+
+face_pause = threading.Event()
+
+def check_face_pause():
+    if face_pause.is_set():
+        progress.update(paused=True, pause_requested=False)
+        while face_pause.is_set():
+            time.sleep(0.1)
+        progress.update(paused=False, pause_requested=False)
 
 def install(app, lib):
     connect, data, state, lock = lib["connect"], lib["DATA"], lib["state"], lib["lock"]
@@ -78,64 +89,59 @@ def install(app, lib):
 
     def worker(root, paths, cv2, np):
         errors = []
+        previous_threads = cv2.getNumThreads() if hasattr(cv2, "getNumThreads") else None
         try:
-            detector = cv2.FaceDetectorYN.create(
-                str(paths[0]), "", (320, 320), 0.85, 0.3, 5000
-            )
-            recognizer = cv2.FaceRecognizerSF.create(str(paths[1]), "")
+            if previous_threads is not None:
+                cv2.setNumThreads(max(1, min(4, (os.cpu_count() or 2) // 2)))
+            local = threading.local()
+            def extract(row):
+                try:
+                    if not hasattr(local, "detector"):
+                        local.detector = cv2.FaceDetectorYN.create(str(paths[0]), "", (320, 320), 0.85, 0.3, 5000)
+                        local.recognizer = cv2.FaceRecognizerSF.create(str(paths[1]), "")
+                    detector, recognizer = local.detector, local.recognizer
+                    path = lib["resolve_photo"](row, root)
+                    found = []
+                    if row["media_type"] == "video":
+                        frames = lib["video"].face_frames(path, row["duration"])
+                    else:
+                        with Image.open(path) as original:
+                            frames = [(None, ImageOps.exif_transpose(original).convert("RGB"))]
+                    for frame_time, img in frames:
+                        with img:
+                            img.thumbnail((1600, 1600))
+                            width, height = img.size
+                            bgr = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
+                        if width < 32 or height < 32:
+                            continue
+                        detector.setInputSize((width, height))
+                        _, detections = detector.detect(bgr)
+                        if detections is not None:
+                            for face in detections:
+                                aligned = recognizer.alignCrop(bgr, face)
+                                vector = recognizer.feature(aligned).reshape(-1).astype(np.float32)
+                                norm = np.linalg.norm(vector)
+                                if norm:
+                                    x, y, w, h = [float(n) for n in face[:4]]
+                                    found.append((row["id"], x / width, y / height, w / width, h / height, (vector / norm).tobytes(), frame_time))
+                    return found, None
+                except Exception as exc:
+                    return None, str(exc)
+
             with closing(connect()) as c:
                 rows = c.execute("""SELECT p.* FROM photos p LEFT JOIN face_scan_results s ON s.photo_id=p.id
                     WHERE p.available=1 AND (s.photo_id IS NULL OR s.size!=p.size OR s.mtime_ns!=p.mtime_ns)
                     ORDER BY p.taken_at DESC, p.id DESC""").fetchall()
-                progress.update(total=len(rows), message="Scanning photos for faces")
-                for row in rows:
-                    try:
-                        path = lib["resolve_photo"](row, root)
-                        found = []
-                        if row["media_type"] == "video":
-                            frames = lib["video"].face_frames(path, row["duration"])
-                        else:
-                            with Image.open(path) as original:
-                                frames = [
-                                    (
-                                        None,
-                                        ImageOps.exif_transpose(original).convert(
-                                            "RGB"
-                                        ),
-                                    )
-                                ]
-                        for frame_time, img in frames:
-                            with img:
-                                img.thumbnail((1600, 1600))
-                                width, height = img.size
-                                bgr = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
-                            if width < 32 or height < 32:
-                                continue
-                            detector.setInputSize((width, height))
-                            _, detections = detector.detect(bgr)
-                            if detections is not None:
-                                for face in detections:
-                                    aligned = recognizer.alignCrop(bgr, face)
-                                    vector = (
-                                        recognizer.feature(aligned)
-                                        .reshape(-1)
-                                        .astype(np.float32)
-                                    )
-                                    norm = np.linalg.norm(vector)
-                                    if not norm:
-                                        continue
-                                    x, y, w, h = [float(n) for n in face[:4]]
-                                    found.append(
-                                        (
-                                            row["id"],
-                                            x / width,
-                                            y / height,
-                                            w / width,
-                                            h / height,
-                                            (vector / norm).tobytes(),
-                                            frame_time,
-                                        )
-                                    )
+                progress.update(total=len(rows), message="Scanning photos and videos for faces")
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="face-scan") as executor:
+                  for start in range(0, len(rows), 2):
+                    check_face_pause()
+                    batch = rows[start:start + 2]
+                    results = list(executor.map(extract, batch))
+                    for row, (found, failure) in zip(batch, results):
+                      try:
+                        if failure is not None:
+                            raise ValueError(failure)
                         c.execute(
                             "DELETE FROM person_order WHERE face_id IN (SELECT id FROM detected_faces WHERE photo_id=?)",
                             (row["id"],),
@@ -168,19 +174,21 @@ def install(app, lib):
                             (row["id"], row["size"], row["mtime_ns"]),
                         )
                         c.commit()
-                    except Exception as exc:
+                      except Exception as exc:
                         c.rollback()
                         errors.append(f"{row['filename']}: {exc}")
-                    progress["processed"] += 1
+                      progress["processed"] += 1
             progress["message"] = "Face scan complete"
         except Exception as exc:
             errors.append(str(exc))
             progress["message"] = "Face scan failed"
         finally:
             try:
+                if previous_threads is not None:
+                    cv2.setNumThreads(previous_threads)
                 lib["record_issues"]("People scan", errors)
             finally:
-                progress.update(running=False, errors=errors)
+                progress.update(running=False, errors=errors, paused=False, pause_requested=False, elapsed_seconds=time.monotonic()-progress.get("started_monotonic", time.monotonic()))
                 state["face_running"] = False
 
     @app.get("/api/faces/status")
@@ -195,6 +203,7 @@ def install(app, lib):
             **progress,
             "count": count,
             "models_ready": all((data / "models" / name).is_file() for name in MODELS),
+            "elapsed_seconds": max(0,time.monotonic()-progress["started_monotonic"]) if progress.get("running") and progress.get("started_monotonic") is not None else progress.get("elapsed_seconds",0),
         }
 
     @app.post("/api/faces/scan")
@@ -205,7 +214,9 @@ def install(app, lib):
             if state["running"] or state.get("face_running"):
                 raise HTTPException(409, "Wait for the current scan to finish")
             state["face_running"] = True
+            face_pause.clear()
             progress.update(
+                paused=False, pause_requested=False, started_monotonic=time.monotonic(), elapsed_seconds=0,
                 running=True,
                 processed=0,
                 total=0,
@@ -216,6 +227,24 @@ def install(app, lib):
                 target=worker, args=(root, paths, cv2, np), daemon=True
             ).start()
         return {"started": True}
+
+    @app.post("/api/faces/scan/pause")
+    def pause_face_scan():
+        with lock:
+            if not progress["running"]:
+                raise HTTPException(409, "Face scan is not running")
+            face_pause.set()
+            progress["pause_requested"] = True
+        return {"pause_requested": True}
+
+    @app.post("/api/faces/scan/resume")
+    def resume_face_scan():
+        with lock:
+            if not progress["running"] or not face_pause.is_set():
+                raise HTTPException(409, "Face scan is not paused")
+            face_pause.clear()
+            progress.update(paused=False, pause_requested=False)
+        return {"resumed": True}
 
     def group_faces():
         """Group similar detections without merging two faces from the same photo."""
